@@ -33,6 +33,21 @@ class Bar:
     end: bool = False            # a double bar closes here
 
 
+def main_time(text: str) -> tuple[int, int] | None:
+    """The time signature most of the chart is in. The band keeps one meter for a whole tune,
+    so for a chart that changes, the first one written can be the wrong one. None if none is written."""
+    marks = list(re.finditer(r"T(\d\d)", text))
+    count: dict[str, float] = {}
+    for m, after in zip(marks, [*marks[1:], None]):
+        part = text[m.end():after.start() if after else len(text)]
+        quarters = 4.0 if m[1] == "12" else 4 * int(m[1][0]) / int(m[1][1])      # by time, not by bars: a 2/4 bar is a short one
+        count[m[1]] = count.get(m[1], 0) + quarters * max(1, len(read_bars(part)))
+    if not count:
+        return None
+    best = max(count, key=lambda k: count[k])        # the first written wins a tie
+    return (12, 8) if best == "12" else (int(best[0]), int(best[1]))
+
+
 def read_bars(text: str) -> list[Bar]:
     bars: list[Bar] = []
     now, content, copies = Bar(), False, 0

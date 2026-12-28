@@ -17,7 +17,7 @@ offsets, which is fine for "did the right notes come out?" verification.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from ..analysis import scales as scales_mod
@@ -45,6 +45,7 @@ class StyleEvent:
     pitch: int
     velocity: int
     duration_ms: int
+    uid: int = field(default=0, kw_only=True, compare=False)     # given by the clock, to tell planned from played
 
 
 # ---------------------------------------------------------------------------

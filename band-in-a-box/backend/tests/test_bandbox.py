@@ -64,7 +64,7 @@ def test_a_fixed_swing_is_kept():
 
 def test_the_songbook_loads_and_every_chord_can_be_read_in_any_key():
     index = LIB.index()
-    assert len(index) == 1460
+    assert sum("Jazz 1460" in row[7] for row in index) == 1460
     for i, *_ in index[::9]:
         s = LIB.get(i)
         for shift in (0, 5, -3):
@@ -174,6 +174,9 @@ def test_the_band_plays_changes_and_leaves_when_the_app_goes():
         assert e["meter"] == 3 and 3 <= e["bar"] <= 5
         send("chart", at=16, **sheet("bossa", 3))
         assert until("bar", lambda e: e["rev"] == 3)["bar"] == 16
+        send("player", slot="bass", who="driver")               # someone else sits down, someone leaves
+        send("strip", slot="drums", on=False)
+        until("plan", lambda e: e["bar"] >= 18)
         send("stop", now=False)
         until("ending")
         assert until("stopped")["rev"] == 3
@@ -237,6 +240,29 @@ def test_the_live_connection_changes_and_remembers(client, tmp_path):
         assert (m["genre"], m["shift"]) == ("bossa", 2)
 
 
+def test_the_players_you_pick_stay_with_you(client):
+    kinds = client.get("/api/library").json()["players"]
+    assert {p["id"] for p in kinds["bass"]} >= {"neutral", "anchor", "driver"}
+    with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765"}) as ws:
+        for m in ({"do": "player", "slot": "bass", "who": "anchor"}, {"do": "genre", "id": "funk"}):
+            ws.send_json(m)
+        while (m := ws.receive_json())["type"] != "state" or m["genre"] != "funk":
+            pass
+        assert m["players"] == {"bass": "anchor"}                 # the same bassist in another style
+        ws.send_json({"do": "player", "slot": "bass", "who": "nobody"})
+        while ws.receive_json()["type"] != "problem":
+            pass
+
+
+def test_picked_players_survive_a_restart(tmp_path):
+    first = Studio(tmp_path, silent=True)
+    first.do({"do": "player", "slot": "drums", "who": "late-night"})
+    first._write_settings()
+    assert Studio(tmp_path, silent=True).players == {"drums": "late-night"}
+    (tmp_path / "settings.json").write_text('{"players": {"drums": "gone", "tuba": "anchor"}}')
+    assert Studio(tmp_path, silent=True).players == {}
+
+
 # ----- listening ----------------------------------------------------------------------------------
 
 def _recording(changes: list[str], bpm: float, times: int) -> np.ndarray:
@@ -282,3 +308,12 @@ def test_silence_and_missing_files_are_explained(tmp_path):
         listen.decode(tmp_path / "nothing.mp3")
     with pytest.raises(listen.Unheard):
         listen.hear(np.zeros(listen.SR * 10, np.float32) + 1e-6)
+
+
+def test_a_player_kept_on_logic_still_sounds_when_logic_is_closed(tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps({"mix": {"medium-swing": {"drums": {"out": "logic", "volume": 90}}}}))
+    studio = Studio(tmp_path, silent=True)
+    drums = lambda: next(s for s in studio.strips if s.slot == "drums")
+    assert (drums().out, drums().volume) == ("synth", 90)
+    studio._heard({"ev": "logic", "on": True})
+    assert drums().out == "logic"

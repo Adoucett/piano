@@ -10,6 +10,7 @@ second keys 7, percussion 8, drums 10, brush swirl 11.
 from __future__ import annotations
 
 import logging
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -25,9 +26,22 @@ from ..midi.output_router import MidiOutputRouter
 log = logging.getLogger(__name__)
 
 SLOTS = ("bass", "drums", "keys", "keys2", "guitar", "pad", "lead", "perc")
+LOGIC_HAS = ("bass", "drums")      # what "Live Band.logicx" has a track for; the page can add to this
 LOGIC_CHANNEL = {"piano": 0, "bass": 1, "keys": 2, "guitar": 3, "pad": 4, "lead": 5, "keys2": 6, "perc": 7, "drums": 9, "swirl": 10}
 SYNTH_CHANNEL = {"piano": 0, "bass": 1, "keys": 2, "guitar": 3, "pad": 4, "lead": 5, "keys2": 6, "perc": 7, "drums": 9}
+EXPRESSION = 11                  # turns an instrument in Logic down without moving its fader
+BY_EXPRESSION = ("drums", "swirl")       # the instruments in Logic that listen to it; the bass there does not
+FULL = 0.85                      # the master fader here means: as Logic is mixed
 GAIN = 0.55                      # for a style nobody has measured
+
+
+def logic_cpu() -> float:
+    """How hard Logic is working, in percent of one processor. 0 if that cannot be told."""
+    try:
+        text = subprocess.run(["ps", "-Aceo", "%cpu=,comm="], capture_output=True, text=True, timeout=3, check=False).stdout
+        return sum(float(line.split()[0].replace(",", ".")) for line in text.splitlines() if line.strip().endswith("Logic Pro"))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return 0.0
 
 
 @dataclass
@@ -48,18 +62,25 @@ def strips_for(genre: Genre, logic: bool) -> list[Strip]:
     """The mixer as a genre wants it. Bass and drums go to Logic only where
     the sounds loaded there suit the style."""
     out = "logic" if logic and genre.logic else "synth"
-    faders = BALANCE.get(genre.id, {})
     parts = [Strip("bass", "Bass", genre.bass_sound, out=out), Strip("drums", "Drums", genre.kit, out=out),
              *(Strip(p.slot, p.name, p.program, p.on, pan=p.pan) for p in genre.parts)]
     for s in parts:                              # Logic has a balance of its own
-        s.volume = int(faders.get(s.slot, 90)) if s.out == "synth" else 100
+        s.volume = usual_volume(genre, s.slot, s.out)
     return parts
+
+
+def usual_volume(genre: Genre, slot: str, out: str) -> int:
+    """Where a fader stands until somebody moves it."""
+    return int(BALANCE.get(genre.id, {}).get(slot, 90)) if out == "synth" else 100
 
 
 class Mixer:
     def __init__(self, on_note: Callable[[str, int], None] | None = None) -> None:
         self.strips: dict[str, Strip] = {}
         self.on_note = on_note                   # told (slot, velocity) of every note that sounds
+        self.on_sent: Callable[..., None] | None = None      # told ("on" | "off" | "muted", slot, pitch, velocity, where)
+        self._shut = False                       # after a panic nothing sounds until the next tune
+        self.logic_piano = True
         self.silent = False                      # for tests: do everything but make sound
         self._router: MidiOutputRouter | None = None
         self._synth: Any = None
@@ -72,9 +93,17 @@ class Mixer:
 
     def open(self) -> str | None:
         """Open whatever the strips need. Returns a problem to show, or None."""
+        problem = self.prepare({s.out for s in self.strips.values()})
+        if problem is None:
+            for s in self.strips.values():
+                self._program(s)
+        return problem
+
+    def prepare(self, outs: set[str]) -> str | None:
+        """Open these outputs if they are not. Loading the sounds takes a while, so
+        while the band plays this belongs in another thread."""
         if self.silent:
             return None
-        outs = {s.out for s in self.strips.values()}
         if "logic" in outs and self._router is None:
             if band_is_playing():
                 return "Another live band is already playing in a terminal. Stop that one first (Ctrl-C there)."
@@ -82,10 +111,9 @@ class Mixer:
             if not router.open_virtual(PORT_NAME):
                 return "Could not create the MIDI port for Logic."
             self._router = router
+            self._level_in_logic()
         if "synth" in outs and self._synth is None and not self._open_synth():
             return "The built-in sounds are not available (FluidSynth or its sound file is missing)."
-        for s in self.strips.values():
-            self._program(s)
         return None
 
     def _open_synth(self, driver: str | None = "coreaudio") -> bool:
@@ -115,10 +143,26 @@ class Mixer:
         return self.open() if self._synth or self._router else None
 
     def set_gain(self, genre: Genre, level: float) -> None:
-        """How loud the built-in sounds are: the style's own gain, times the master fader."""
+        """How loud everybody is: the style's own gain, times the master fader."""
         self._gain, self._level = BALANCE.get(genre.id, {}).get("gain", GAIN), level
+        self._level_in_logic()
         if self._synth is not None:
             self._synth.setting("synth.gain", self._gain * self._level)
+
+    def _level_in_logic(self) -> None:
+        """Logic's faders are his. The master turns the instruments down instead: the drums
+        by expression, the others by how hard they are played."""
+        if self._router is not None:
+            for name in BY_EXPRESSION:
+                self._router.control_change(EXPRESSION, round(127 * min(1.0, self._level / FULL)), channel=LOGIC_CHANNEL[name])
+
+    def remind_logic(self) -> None:
+        """Logic forgets what was turned down when it opens a project, or a keyboard is plugged in."""
+        if self._router is not None:
+            if not self.logic_piano:
+                self.set_logic_piano(False)
+            if self._level < FULL:
+                self._level_in_logic()
 
     def update(self, slot: str, **change: Any) -> str | None:
         s = self.strips.get(slot)
@@ -127,10 +171,21 @@ class Mixer:
         for k, v in change.items():
             if k in Strip.__dataclass_fields__ and k != "slot":
                 setattr(s, k, type(getattr(s, k))(v))
-        if not self.audible(slot) or "out" in change:
-            self._let_go(slot)
+        for other in {k[0] for k in self._held}:     # one solo silences all the others
+            if not self.audible(other) or other == slot and "out" in change:
+                self._let_go(other)
         problem = self.open() if "out" in change and (self._synth or self._router) else None
         self._program(s)
+        return problem
+
+    def set_logic_piano(self, on: bool) -> str | None:
+        """Logic's own piano, which the Nord plays directly: heard or not. A problem, or None."""
+        if on and self._router is None:
+            return None                          # it was never turned down
+        problem = self.prepare({"logic"})
+        if problem is None and self._router is not None:
+            self._router.control_change(EXPRESSION, 127 if on else 0, channel=LOGIC_CHANNEL["piano"])
+            self.logic_piano = on
         return problem
 
     def audible(self, slot: str) -> bool:
@@ -138,6 +193,12 @@ class Mixer:
         if s is None:
             return slot == "piano"
         return s.on and (s.solo or not any(x.solo for x in self.strips.values()))
+
+    def present(self, slot: str) -> bool:
+        """Is this player on the stand? The others play differently when it is not.
+        Solo does not count: that is for listening closely, not for sending people home."""
+        s = self.strips.get(slot)
+        return s is None or s.on
 
     def _program(self, s: Strip) -> None:
         if self._synth is None or s.out != "synth":
@@ -151,22 +212,29 @@ class Mixer:
     # ----- notes ----------------------------------------------------------------------
 
     def on(self, slot: str, pitch: int, velocity: int) -> None:
-        if not self.audible(slot):
+        if self._shut or not self.audible(slot):
+            if self.on_sent is not None:
+                self.on_sent("muted", slot, pitch, velocity, None)
             return
         s = self.strips.get(slot) or Strip(slot)
         where = self._where(s, pitch)
         if where is None:
+            if self.on_sent is not None:
+                self.on_sent("muted", slot, pitch, velocity, None)
             return
         self.off(slot, pitch)
         self._held[slot, pitch] = where
         self._count[where] = self._count.get(where, 0) + 1
         out, ch, key = where
         if out == "logic":                       # a volume message would move Logic's own fader
-            velocity = max(1, min(127, round(velocity * s.volume / 100)))
-            if self._router is not None:
+            level = 1.0 if slot in BY_EXPRESSION else min(1.0, self._level / FULL)
+            velocity = max(1, min(127, round(velocity * level * s.volume / 100)))
+            if self._router is not None and level > 0.02:
                 self._router.note_on(key, velocity, channel=ch)
         elif self._synth is not None:
             self._synth.noteon(ch, key, velocity)
+        if self.on_sent is not None:
+            self.on_sent("on", slot, pitch, velocity, where)
         if self.on_note is not None:
             self.on_note(slot, velocity)
 
@@ -180,6 +248,8 @@ class Mixer:
             return
         self._count.pop(where, None)
         out, ch, key = where
+        if self.on_sent is not None:
+            self.on_sent("off", slot, pitch, 0, where)
         if out == "logic" and self._router is not None:
             self._router.note_off(key, channel=ch)
         elif out == "synth" and self._synth is not None:
@@ -211,9 +281,30 @@ class Mixer:
         for key in list(self._held):
             self.off(*key)
 
+    def panic(self) -> None:
+        """Quiet, now, and it stays quiet until :meth:`reopen`. The channel the
+        player's own piano may use is left alone."""
+        self._shut = True
+        self.close()
+        for name, ch in LOGIC_CHANNEL.items():
+            if self._router is not None and name != "piano":
+                self._router.all_notes_off(channel=ch)
+                self._router.control_change(120, 0, channel=ch)      # all sound off: tails too
+        if self._synth is not None:
+            for ch in SYNTH_CHANNEL.values():
+                self._synth.cc(ch, 123, 0)
+                self._synth.cc(ch, 120, 0)
+
+    def reopen(self) -> None:
+        self._shut = False
+
     def shut_down(self) -> None:
         self.close()
         if self._router is not None:
+            if not self.logic_piano:             # do not leave it silent without us
+                self.set_logic_piano(True)
+            self._level = FULL                   # nor the drums turned down
+            self._level_in_logic()
             for ch in LOGIC_CHANNEL.values():
                 self._router.all_notes_off(channel=ch)
             time.sleep(0.05)                     # let the last note-offs out before the port goes
@@ -231,4 +322,4 @@ class Mixer:
         return out
 
 
-__all__ = ["Mixer", "SLOTS", "Strip", "logic_is_running", "strips_for"]
+__all__ = ["LOGIC_CHANNEL", "LOGIC_HAS", "Mixer", "SLOTS", "Strip", "logic_cpu", "logic_is_running", "strips_for", "usual_volume"]

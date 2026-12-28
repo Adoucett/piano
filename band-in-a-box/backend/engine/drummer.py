@@ -8,7 +8,7 @@ drummer develops one, instead of being drawn afresh every bar.
 from __future__ import annotations
 
 import random
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Sequence
 
 if TYPE_CHECKING:
     from .style_reactive import BarContext, Intent
@@ -139,7 +139,9 @@ class Drummer:
 
     def _comp(self, ctx, it, put) -> None:
         heat, busy, rng, bpb = it.heat, it.busy, self.rng, ctx.beats_per_bar
-        if self._cell_left <= 0 or it.section_start:
+        if it.cell:                                  # he has a particular idea this time
+            self._cell, self._cell_left, self._cell_bar = it.cell, 4, 0
+        elif self._cell_left <= 0 or it.section_start:
             # Something he is not already playing, and not the idea we just had.
             free = lambda c: sum(q in it.his_spots for q in c) + (2 if c == self._cell else 0) + rng.random() * 1.5
             self._cell = min(CELLS, key=free)
@@ -156,8 +158,8 @@ class Drummer:
                 put(q, KICK, 34 + 42 * heat, "kick")
         else:                                        # feathered: felt more than heard
             for q in range(bpb) if it.bass == "walk" else range(0, bpb, 2):
-                put(q, KICK, 15 + 21 * heat, "kick")
-        if bpb != 4 or rng.random() > 0.35 + 0.6 * busy:
+                put(q, KICK, 15 + 21 * heat + (14 if it.alone else 0), "kick")     # no bass: let it be heard
+        if bpb != 4 or not it.cell and rng.random() > 0.35 + 0.6 * busy + 0.25 * it.risk:
             return                                   # leave it open
         notes = [q - 4 * bar for q in self._cell if q // 4 == bar]
         if repeat and notes and rng.random() < 0.6:  # the idea comes back a little changed
@@ -205,11 +207,13 @@ class Drummer:
                       34 + 42 * heat + 16 * a, "fill") for i, (q, a) in enumerate(spots)]
         return out
 
-    def solo(self, ctx: "BarContext", it: "Intent", bar: int, of: int) -> list[Stroke]:
+    def solo(self, ctx: "BarContext", it: "Intent", bar: int, of: int, his: Sequence[float] = ()) -> list[Stroke]:
         """One bar of a drum solo of ``of`` bars: an idea, the idea moved around the
         drums, then building into a fill that hands the time back."""
         bpb, heat, rng = ctx.beats_per_bar, it.heat, self.rng
-        if bar % 2 == 0 or not self._motif:
+        if his and bar == 0:
+            self._motif = list(his)              # his own rhythm, to be moved around the drums
+        elif bar % 2 == 0 or not self._motif:
             cells = ((0,), (0, .5), (.5,), (0, T, 2 * T), (0, 2 * T), (2 * T,), ())
             weights = (3, 4, 2, 1 + 3 * it.busy, 3, 2, 1.5)
             self._motif = [q + c for q in range(bpb) for c in rng.choices(cells, weights)[0]] or [0.0, 1.5]

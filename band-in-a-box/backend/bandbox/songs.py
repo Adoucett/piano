@@ -17,10 +17,11 @@ from typing import Any
 
 from ..analysis import ireal
 from ..analysis.changes import parse_chord_symbol
-from ..analysis.ireal_form import play_order
+from ..analysis.ireal_form import main_time, play_order
 from ..engine import band_chart
 from ..engine.genres import DEFAULT, FOR_STYLE, GENRES, TEMPO_FOR_STYLE
 from ..engine.harmony import plain_symbol
+from . import playlists
 from .progressions import PROGRESSIONS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,7 +120,34 @@ def _catalog() -> dict[str, ireal.Standard]:
         while key in out:
             key, n = f"{slug}-{n}", n + 1
         out[key] = t
+        _BOOKS[key] = [playlists.JAZZ]
+    by_title: dict[str, list[str]] = {}
+    for i, t in out.items():
+        by_title.setdefault(_slug(t.title), []).append(i)
+    for t in playlists.all_tunes():              # after the first songbook, so its ids never change
+        slug, n = _slug(t.title), 2
+        same = next((i for i in by_title.get(slug, ()) if _same_chart(out[i], t)), None)
+        if same is None:
+            same = slug
+            while same in out:
+                same, n = f"{slug}-{n}", n + 1
+            out[same] = t
+            by_title.setdefault(slug, []).append(same)
+        if t.playlist not in _BOOKS.setdefault(same, []):
+            _BOOKS[same].append(t.playlist)
     return out
+
+
+_BOOKS: dict[str, list[str]] = {}                # id -> the playlists it is in
+
+
+def _same_chart(a: ireal.Standard, b: ireal.Standard) -> bool:
+    x, y = from_standard(a, ""), from_standard(b, "")
+    return (x["key"], x["minor"], x["bars"]) == (y["key"], y["minor"], y["bars"])
+
+
+def _composer(t: ireal.Standard) -> str:
+    return t.composer if isinstance(t, playlists.PlaylistTune) else _first_name_first(t.composer)
 
 
 def _first_name_first(name: str) -> str:
@@ -139,10 +167,13 @@ def from_standard(t: ireal.Standard, song_id: str) -> dict:
         if text:
             bars.append(text)
     key, minor = _split_key(t.key)
-    genre = FOR_STYLE.get(t.style, DEFAULT)
-    top, bottom = t.time_signature
-    meter = top if bottom == 4 and top in (3, 4, 5, 6, 7) else 3 if top == 6 else 4
-    return {"id": song_id, "title": t.title, "composer": _first_name_first(t.composer), "key": key, "minor": minor, "style": t.style,
+    genre = getattr(t, "genre", "") or FOR_STYLE.get(t.style, DEFAULT)
+    top, bottom = (main_time(t.chord_string) if t.chord_string else None) or t.time_signature
+    # Six-eight and nine-eight go in three; twelve-eight is four beats of triplets.
+    meter = top if bottom == 4 and top in (2, 3, 4, 5, 6, 7) else 3 if top in (6, 9) else 4
+    if GENRES[genre].meter and GENRES[genre].meter != meter:
+        genre = DEFAULT                          # a waltz in name, but most of it is not
+    return {"id": song_id, "title": t.title, "composer": _composer(t), "key": key, "minor": minor, "style": t.style,
             "genre": genre, "bpm": t.bpm if 40 <= (t.bpm or 0) <= 320 else TEMPO_FOR_STYLE.get(t.style, GENRES[genre].bpm),
             "meter": meter, "bars": bars, "marks": {"0": ""} | marks, "intro": intro, "source": {"kind": "songbook"}}
 
@@ -266,8 +297,8 @@ class Library:
         self.songs = home / "songs"
 
     def index(self) -> list[list]:
-        """The songbook as short rows: id, title, composer, key, style, meter, bars."""
-        return [[i, t.title, _first_name_first(t.composer), t.key.replace("-", "m"), t.style, t.time_signature[0], len(t.measures)] for i, t in _catalog().items()]
+        """The songbook as short rows: id, title, composer, key, style, meter, bars, playlists."""
+        return [[i, t.title, _composer(t), t.key.replace("-", "m"), t.style, t.time_signature[0], len(t.measures), _BOOKS[i]] for i, t in _catalog().items()]
 
     def mine(self) -> list[dict]:
         out = []

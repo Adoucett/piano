@@ -38,6 +38,25 @@ function connect() {
   ws.onclose = () => { toast("Lost the band. Trying again."); setTimeout(connect, 1000); };
 }
 
+let guess = null;
+function drawGuess() {
+  const box = $("#guess"), m = guess;
+  box.hidden = !S?.listen;
+  if (box.hidden) return;
+  const pct = v => `${Math.round(100 * (v || 0))}%`;
+  const say = {
+    unknown: "Nothing I know, or not enough yet.", listening: "Listening.", off: m?.problem || "Starting.",
+    ambiguous: "One of several tunes with the same changes:", song: "Sounds like this, somewhere in the form:", located: "Sounds like this:",
+  }[m?.status || "off"];
+  const show = ["ambiguous", "song", "located"].includes(m?.status) ? m.candidates : [];
+  box.replaceChildren(el("span", {}, say), ...show.map(c => {
+    const bars = c.bars || [], where = !bars.length ? "" : bars.length === 1 ? `, bar ${bars[0] + 1}` : `, bar ${bars.slice(0, 4).map(b => b + 1).join(" or ")}`;
+    return el("button", { type: "button", className: "quiet", disabled: S.playing !== "stopped", title: S.playing === "stopped" ? "Put it on the stand. Nothing starts to play." : "Stop the band first",
+      onclick: () => send("load_guess", { id: c.song_id, shift: c.shift }) }, `${c.title} in ${pretty(c.key)}${where}`);
+  }));
+  if (show.length) box.append(el("span", {}, `Tune ${pct(m.confidence.song)}, key ${pct(m.confidence.key)}, place ${pct(m.confidence.position)}, pulse ${pct(m.confidence.pulse)}`));
+}
+
 let toastTimer;
 function toast(text) {
   $("#toast").textContent = text;
@@ -48,16 +67,20 @@ function toast(text) {
 
 // ---------------------------------------------------------------- what arrives
 
+let version = null;
 const on = {
+  hello(m) { if (version && version !== m.version) location.reload(); version = m.version; },
   state(m) {
     const before = S;
     S = m;
-    if (S.playing === "stopped" && before && before.playing !== "stopped") { now = null; count = null; energy.length = 0; }
+    if (S.playing === "stopped" && before && before.playing !== "stopped") { now = null; count = null; energy.length = 0; plans.clear(); }
     draw(before);
   },
-  bar(m) { now = m; count = null; if (S) { S.at = m; if (Number($("#bpm").value) !== m.bpm && document.activeElement !== $("#bpm")) $("#bpm").value = m.bpm; } showBar(); },
+  bar(m) { now = m; count = null; if (S) { S.at = m; if (Number($("#bpm").value) !== m.bpm && document.activeElement !== $("#bpm")) $("#bpm").value = m.bpm; } showBar(); drawPeople(); },
   count(m) { count = m; },
-  plan(m) { heard(m); },
+  plan(m) { plans.set(m.bar, m); for (const k of plans.keys()) if (k < m.bar - 4 || k > m.bar) plans.delete(k); heard(m); },
+  session(m) { if (S) { S.session = m; drawSession(); } },
+  no_track(m) { openStrip = m.slot; noTrack = m; setView(innerWidth > 1180 ? view : "booth"); stripStamp = ""; drawStrips(); stripEls[m.slot]?.scrollIntoView({ block: "nearest" }); },
   frame(m) {
     for (const [slot, v] of Object.entries(m.hits)) hits[slot] = Math.max(hits[slot] || 0, v / 127);
     for (const [k, v] of m.keys) keyEls[k]?.classList.toggle("down", v > 0);
@@ -65,7 +88,18 @@ const on = {
   mine(m) { lib.mine = m.songs; if (tab === "mine") drawList(); },
   favourites(m) { starred = new Set(m.ids); drawStar(); if ($("#by-star").getAttribute("aria-pressed") === "true") drawList(); },
   problem(m) { toast(m.text); },
+  guess(m) { guess = m; drawGuess(); },
+  leader(m) { if (S) { S.ai = m; drawLeader(); } },
+  leader_log(m) { const i = decided.findIndex(d => d.id === m.line.id); if (i < 0) decided.push(m.line); else decided[i] = m.line; drawDecided(); },
+  talk(m) { talked.push(m.line); drawTalk(); },
+  talk_all(m) { talked = m.lines; decided = m.log; drawTalk(); drawDecided(); },
+  talking(m) { $("#talk").classList.toggle("busy", m.on); $("#talk-go").disabled = m.on; $("#talk-go").textContent = m.on ? m.text || "Thinking" : "Send"; },
+  take(m) {
+    const length = `${Math.floor(m.seconds / 60)}:${String(Math.floor(m.seconds % 60)).padStart(2, "0")}`;
+    toast(`Saved ${length} with ${m.notes} of your notes${m.complete ? "" : ". INCOMPLETE: " + m.problems.map(p => p.text).join(", ")}. ${m.path.split("/").slice(-4).join("/")}`);
+  },
   listening(m) { listening(m); },
+  studying(m) { studying(m); },
 };
 
 // ---------------------------------------------------------------- the clock's picture
@@ -74,6 +108,12 @@ let now = null, count = null;
 const hits = {}, energy = [];
 let hereEl = null, lastBeat = -1;
 
+/** Keep a bar in sight, with the lines after it. Measured on screen: a bar's own offset counts from its line. */
+function reveal(bar) {
+  const c = $("#chart"), box = c.getBoundingClientRect(), b = bar.getBoundingClientRect();
+  const top = b.top - box.top, room = c.clientHeight;
+  if (top < 4 || top + b.height * 2.6 > room) c.scrollTo({ top: Math.max(0, c.scrollTop + top - Math.min(room * .2, b.height * 1.4)), behavior: "smooth" });
+}
 function showBar() {
   hereEl?.classList.remove("here");
   hereEl = null;
@@ -82,15 +122,16 @@ function showBar() {
   hereEl = $(`#chart .bar[data-i="${now.bar}"]`);
   if (hereEl) {
     hereEl.classList.add("here");
-    const c = $("#chart"), top = hereEl.offsetTop - c.offsetTop;
-    if (top < c.scrollTop + 10 || top + hereEl.offsetHeight * 2.2 > c.scrollTop + c.clientHeight) c.scrollTo({ top: Math.max(0, top - c.clientHeight * .28), behavior: "smooth" });
+    reveal(hereEl);
   }
 }
 
 function chordAt(bar, beat, printed) {
   const text = S.printed[printed]?.bars[bar];
   if (!text) return "";
-  const c = text.split(" "), m = S.meter;
+  return spread(text.split(" "), beat, S.meter);
+}
+function spread(c, beat, m) {
   const lens = c.length === 1 ? [m] : c.length === 2 ? [m - (m >> 1), m >> 1] : [m - c.length + 1, ...Array(c.length - 1).fill(1)];
   let t = 0;
   for (let i = 0; i < c.length; i++) { t += lens[i]; if (beat < t) return c[i]; }
@@ -116,7 +157,7 @@ function frame() {
   }
   for (const s of S.strips) {
     const e = stripEls[s.slot];
-    if (e && hits[s.slot] !== undefined) { e.style.setProperty("--hit", hits[s.slot].toFixed(2)); hits[s.slot] = hits[s.slot] < .02 ? undefined : hits[s.slot] * .88; }
+    if (e && hits[s.slot] !== undefined) { e.style.setProperty("--hit", hits[s.slot].toFixed(2)); cardEls[s.slot]?.e.style.setProperty("--hit", hits[s.slot].toFixed(2)); hits[s.slot] = hits[s.slot] < .02 ? undefined : hits[s.slot] * .88; }
   }
 }
 
@@ -125,10 +166,12 @@ function drawNow(beat) {
   const playing = now && S.playing !== "stopped";
   let a = "", b = "";
   if (playing) {
-    a = chordAt(now.bar, beat, now.printed);
+    const own = plans.get(now.n);            // in a jam: what the band really plays, not what is printed
+    a = own?.away ? spread(own.chords, beat, now.meter) : chordAt(now.bar, beat, now.printed);
     const end = S.loop ? S.loop[1] : S.printed[now.printed].bars.length;
     for (let i = beat + 1, bar = now.bar, k = 0; k < 24 && !b; k++, i++) {
       if (i >= now.meter) { i = 0; bar = bar + 1 >= end ? (S.loop ? S.loop[0] : S.song.intro || 0) : bar + 1; }
+      if (S.mode === "free") break;
       const c = chordAt(bar, i, now.printed);
       if (c !== a) b = c;
     }
@@ -264,6 +307,9 @@ function draw(before) {
   $("#choruses").value = S.choruses;
   $("#cycle").value = S.cycle;
   $("#climb").value = S.climb;
+  drawMode();
+  drawPeople();
+  drawSession();
   drawStrips();
   drawKnobs();
   drawInputs();
@@ -290,12 +336,105 @@ async function keepLoop() {
   toast("Saved in Mine.");
 }
 
+// ---------------------------------------------------------------- how it plays with you, and who does what
+
+const plans = new Map();                     // bar -> what the band decided for it
+const SAYS = {
+  chart: "The band reads the chart and follows your touch, not your chords.",
+  jam: "The band starts from the chart. When you play other chords, it goes with you.",
+  free: "No chart. Comp a few bars and the band picks up your changes.",
+};
+const lately = () => now && S.playing !== "stopped" ? plans.get(now.n) : null;
+function drawMode() {
+  document.querySelectorAll("#mode button").forEach(b => b.setAttribute("aria-checked", b.dataset.mode === S.mode));
+  document.body.dataset.mode = S.mode || "chart";
+  $("#alarm").hidden = !S.logic_frozen;
+  if (S.logic_frozen && !$("#alarm").children.length) $("#alarm").replaceChildren("Logic is stuck and has probably gone silent. The band is still playing.", el("button", { className: "ink", onclick: () => send("outs", { to: "synth" }) }, "Use the built-in sounds"));
+  if (!S.logic_frozen) $("#alarm").replaceChildren();
+  sayMode();
+}
+function sayMode() {
+  const p = lately(), box = $("#mode-says");
+  if (!p || S.mode === "chart") { box.textContent = SAYS[S.mode] || ""; return; }
+  const said = [];
+  if (p.heard) said.push("Hearing ", el("b", {}, ...chordNodes(p.heard)), ". "); else said.push(p.touch == null ? "You are resting. " : "No clear chord from you right now. ");
+  if (p.away) said.push("The band is on ", el("b", {}, ...p.chords.flatMap((c, i) => i ? [" ", ...chordNodes(c)] : chordNodes(c))), S.mode === "free" ? "." : ", with you and not the chart.");
+  else said.push(S.mode === "free" ? "Until it knows your chords, it plays the chart." : "The band is on the chart.");
+  box.replaceChildren(...said);
+}
+
+const cardEls = {};
+let cardStamp = "";
+function drawPeople() {
+  const all = S.strips.filter(s => s.on), stamp = all.map(s => s.slot + s.name).join();
+  if (stamp !== cardStamp) {
+    cardStamp = stamp;
+    for (const k in cardEls) delete cardEls[k];
+    $("#cards").replaceChildren(...all.map(s => {
+      const c = { who: el("small"), does: el("p", { className: "does" }), why: el("p", { className: "why" }), level: el("i") };
+      c.e = el("div", { className: "card" }, el("header", {}, el("span", { className: "pulse" }), el("b", {}, s.name), c.who), c.does, c.why, el("div", { className: "level", title: "How hard they are playing" }, c.level));
+      cardEls[s.slot] = c;
+      return c.e;
+    }));
+  }
+  const p = lately(), solo = S.strips.some(s => s.solo);
+  for (const s of all) {
+    const c = cardEls[s.slot], m = p?.people?.[s.slot], who = playerOf(s.slot), quiet = solo && !s.solo;
+    c.who.textContent = [who.id === "neutral" ? "" : who.name, m?.mood].filter(Boolean).join(", ");
+    c.does.textContent = quiet ? "Muted" : m ? m.does : S.playing === "counting" ? "Ready" : S.playing === "stopped" ? "Waiting" : "Playing";
+    c.why.textContent = quiet ? "Somebody else is on solo" : m?.why || "";
+    c.level.style.width = `${Math.round(100 * (m && !quiet ? m.level : 0))}%`;
+    c.e.classList.toggle("out", !!quiet || /^(Laying out|Waiting)/.test(c.does.textContent));
+  }
+  $("#along").textContent = p?.along || (S.playing === "counting" ? "Counting in." : S.playing === "stopped" ? "Press space and play. Each musician says here what they are up to." : "");
+  sayMode();
+}
+
+function drawSession() {
+  const s = S.session, box = $("#rec");
+  box.hidden = !s?.wanted;
+  if (!s) return;
+  box.classList.toggle("on", s.on);
+  box.textContent = s.on ? `Recording ${Math.floor(s.seconds / 60)}:${String(s.seconds % 60).padStart(2, "0")}, ${s.notes.toLocaleString()} notes` : "Records when you play";
+  $("#record").checked = s.wanted;
+}
+
 // ---------------------------------------------------------------- mixer
 
 const stripEls = {};
-let openStrip = null, stripStamp = "";
+const playersFor = slot => lib.players[slot] || lib.players.part;
+const playerOf = slot => playersFor(slot).find(p => p.id === S.players[slot]) || playersFor(slot)[0];
+let trioStamp = "", studyBusy = false;
+const trioNow = () => (lib.trios || []).find(t => t.bass === playerOf("bass").id && t.drums === playerOf("drums").id);
+function drawTrio() {
+  const all = lib.trios || [], t = trioNow();
+  $("#trio").hidden = !all.length;
+  if (!all.length) return;
+  const stamp = all.map(x => x.id + x.name).join();
+  if (stamp !== trioStamp) {
+    trioStamp = stamp;
+    $("#trio-pick").replaceChildren(el("option", { value: "", disabled: true }, "Your own choice"), ...all.map(x => el("option", { value: x.id }, x.name)));
+  }
+  $("#trio-pick").value = t ? t.id : "";
+  $("#trio-about").textContent = t ? t.about : `${playerOf("bass").name} on bass, ${playerOf("drums").name} on drums.`;
+}
+async function learnTrio() {
+  if (studyBusy) return;
+  studyBusy = $("#study-go").disabled = true;
+  $("#study-says").textContent = "Opening the links";
+  try { await api("/api/study", { links: $("#study-links").value, name: $("#study-name").value, base: trioNow()?.id.startsWith("my-") ? "mehldau" : trioNow()?.id || "mehldau" }); }
+  catch (e) { studying({ step: "failed", text: e.message }); }
+}
+async function studying(m) {
+  $("#study-says").textContent = m.step === "done" ? `${m.name} is ready. ${m.about}${m.failed?.length ? " Skipped: " + m.failed.join(" ") : ""}` : m.text;
+  if (m.step !== "done" && m.step !== "failed") return;
+  studyBusy = $("#study-go").disabled = false;
+  if (m.step === "done") { const fresh = await api("/api/library"); lib.trios = fresh.trios; lib.players = fresh.players; send("trio", { id: m.id }); drawTrio(); }
+}
+let openStrip = null, stripStamp = "", noTrack = null;
 function drawStrips() {
-  const stamp = S.genre + S.strips.map(s => s.slot + s.name + s.out).join() + openStrip;
+  drawTrio();
+  const stamp = S.genre + S.strips.map(s => s.slot + s.name + s.out + playerOf(s.slot).id).join() + openStrip + (noTrack?.slot || "");
   if (stamp !== stripStamp) {
     stripStamp = stamp;
     for (const k in stripEls) delete stripEls[k];
@@ -309,27 +448,35 @@ function drawStrips() {
     const v = $("input.volume", e);
     if (document.activeElement !== v || !v.matches(":active")) v.value = s.volume;
     const oct = $(".octave", e);
-    if (oct) { oct.textContent = s.octave ? `${s.octave > 0 ? "+" : "−"}${Math.abs(s.octave)} oct` : "octave"; $("select", e).value = s.program; $(".pan", e).value = s.pan; }
+    if (oct) { oct.textContent = s.octave ? `${s.octave > 0 ? "+" : "−"}${Math.abs(s.octave)} oct` : "octave"; $("select.sound", e).value = s.program; $(".pan", e).value = s.pan; }
   }
 }
 function makeStrip(s) {
-  const set = o => send("strip", { slot: s.slot, set: o }), cur = () => S.strips.find(x => x.slot === s.slot);
+  const set = o => send("strip", { slot: s.slot, set: o }), cur = () => S.strips.find(x => x.slot === s.slot), who = playerOf(s.slot);
   const e = el("div", { className: "strip" },
     el("button", { className: "power", title: "In or out", "aria-label": `${s.name} plays`, onclick: () => set({ on: !cur().on }) }),
-    el("button", { className: "name", title: "Sound, octave and pan", onclick: () => { openStrip = openStrip === s.slot ? null : s.slot; drawStrips(); } }, s.name),
+    el("button", { className: "name", title: "Personality, sound, octave and pan", "aria-expanded": openStrip === s.slot, onclick: () => { openStrip = openStrip === s.slot ? null : s.slot; drawStrips(); } },
+      s.name, who.id === "neutral" ? null : el("small", {}, who.name)),
     el("button", { className: "out", title: s.out === "logic" ? "Plays through Logic. Click for the built-in sound." : "Plays its built-in sound. Click to send it to Logic.", onclick: () => set({ out: cur().out === "logic" ? "synth" : "logic" }) }, s.out === "logic" ? "Logic" : "Built-in"),
     el("button", { className: "solo", title: "Only this", onclick: () => set({ solo: !cur().solo }) }, "Solo"),
     el("input", { type: "range", className: "volume", min: 0, max: 127, "aria-label": `${s.name} volume`, oninput: ev => set({ volume: +ev.target.value }) }));
   if (openStrip === s.slot) {
-    const pick = el("select", { "aria-label": `${s.name} sound`, onchange: ev => set({ program: +ev.target.value }) });
+    const people = el("select", { className: "who", "aria-label": `${s.name} personality`, onchange: ev => send("player", { slot: s.slot, who: ev.target.value }) },
+      ...playersFor(s.slot).map(p => el("option", { value: p.id }, p.name)));
+    people.value = who.id;
+    const pick = el("select", { className: "sound", "aria-label": `${s.name} sound`, onchange: ev => set({ program: +ev.target.value }) });
     if (s.slot === "drums") for (const [n, name] of Object.entries(lib.kits)) pick.append(el("option", { value: n }, name + " kit"));
     else for (const [fam, all] of Object.entries(lib.sounds)) pick.append(Object.assign(el("optgroup"), { label: fam }));
     if (s.slot !== "drums") Object.values(lib.sounds).forEach((all, i) => { for (const [n, name] of Object.entries(all)) pick.children[i].append(el("option", { value: n }, name)); });
     const oct = d => set({ octave: cur().octave + d });
-    e.append(el("div", { className: "more" }, pick,
+    e.append(el("div", { className: "more" }, people, el("p", {}, who.about), pick,
       el("div", { className: "stepper" }, el("button", { onclick: () => oct(-1), "aria-label": "Octave down" }, "−"), el("span", { className: "octave" }), el("button", { onclick: () => oct(1), "aria-label": "Octave up" }, "+")),
       el("label", {}, "Left", el("input", { type: "range", className: "pan", min: 0, max: 127, "aria-label": "Pan", oninput: ev => set({ pan: +ev.target.value }) }), "Right"),
-      s.out === "logic" ? el("label", {}, "In Logic the sound is whatever is on that track.") : null));
+      s.out === "logic" ? el("label", {}, "In Logic the sound is whatever is on that track.") : null,
+      s.out === "logic" && !["bass", "drums"].includes(s.slot) ? button("That track is gone", () => send("logic_track", { slot: s.slot, on: false })) : null));
+    if (noTrack?.slot === s.slot) e.append(el("div", { className: "note" },
+      el("p", {}, `Live Band.logicx has no track for ${s.name}, so in Logic it would be silent. It keeps its built-in sound. To use Logic, add a software instrument track there that listens to MIDI channel ${noTrack.channel} and arm it.`),
+      button("I have that track", () => { noTrack = null; send("logic_track", { slot: s.slot, on: true }); }), button("Leave it", () => { noTrack = null; drawStrips(); })));
   }
   return stripEls[s.slot] = e;
 }
@@ -376,7 +523,11 @@ function makeKnobs() {
   }
   for (const [k, [name, options]] of Object.entries(CHOICE))
     $("#choices").append(el("label", {}, name, el("select", { "data-choice": k, onchange: ev => send("tweak", { set: { [k]: k === "trade" ? +ev.target.value : ev.target.value } }) }, ...Object.entries(options).map(([v, t]) => el("option", { value: v }, t)))));
-  $("#choices").append(el("label", { className: "check" }, el("input", { type: "checkbox", id: "drive", onchange: ev => send("tweak", { set: { drive: ev.target.checked } }) }), "Keep driving when I stop playing"));
+  $("#choices").append(el("label", { className: "check", title: "On in every jam. Without it the band winds down when you rest." }, el("input", { type: "checkbox", id: "drive", onchange: ev => send("tweak", { set: { drive: ev.target.checked } }) }), "Keep driving when I stop playing"),
+    el("label", { className: "check", title: "The bass and chords clear out for the drummer's fills, the kick follows the bass, and the chords move away from your hands." },
+      el("input", { type: "checkbox", id: "interplay", onchange: ev => send("tweak", { set: { interplay: ev.target.checked } }) }), "Play to each other"),
+    el("label", { className: "check", title: "When you keep returning to a rhythmic idea, the band locks in with it." },
+      el("input", { type: "checkbox", id: "motifs", onchange: ev => send("tweak", { set: { motifs: ev.target.checked } }) }), "Remember my ideas"));
 }
 function drawKnobs() {
   for (const [k, e] of Object.entries(knobEls)) {
@@ -391,7 +542,52 @@ function drawKnobs() {
   }
   document.querySelectorAll("[data-choice]").forEach(s => { s.value = S.tweaks[s.dataset.choice]; });
   $("#drive").checked = S.tweaks.drive;
+  $("#listen").checked = !!S.listen;
+  drawLeader();
+  drawGuess();
+  $("#interplay").checked = !!S.tweaks.interplay;
+  $("#motifs").checked = !!S.tweaks.motifs;
   if (!$("#level").matches(":active")) $("#level").value = S.level;
+}
+
+let talked = [], decided = [], folded = true;
+function drawTalk() {
+  const box = $("#talk-lines");
+  box.hidden = !talked.length || folded;
+  $("#talk-fold").hidden = $("#talk-undo").hidden = !talked.length;
+  $("#talk-fold").textContent = folded ? "All" : "Close";
+  const last = talked.findLast(l => l.who === "band");
+  $("#talk-last").hidden = !last;
+  $("#talk-last").textContent = $("#talk-last").title = last ? last.text + (last.did ? ` ${last.soon ? "At the next four bars" : "Set"}: ${pretty(last.did)}` : "") : "";
+  box.replaceChildren(...talked.slice(-20).map(l => el("p", { className: l.who + (l.trouble ? " trouble" : "") }, l.text,
+    l.did ? el("small", {}, (l.soon ? "At the next four bars: " : "Set: ") + pretty(l.did).replace(/^./, c => c.toUpperCase())) : null)));
+  box.scrollTop = box.scrollHeight;
+}
+function drawDecided() {
+  $("#ai-log ol").replaceChildren(...decided.slice(-20).reverse().map(d => el("li", {}, el("b", {}, `Bar ${d.bar}: ${d.what}`), d.why ? ` ${d.why}` : "", d.heard ? el("i", {}, `Heard: ${pretty(d.heard)}`) : null, d.did ? el("small", {}, d.did.replace(/^./, c => c.toUpperCase())) : null)));
+}
+function drawDirector() {
+  const a = S.ai || {}, d = a.director;
+  $("#director").hidden = !a.on || !d;
+  if (!d) return;
+  if (!$("#dials").children.length) {
+    $("#director-pick").append(...Object.entries(S.directors).map(([k, n]) => el("option", { value: k }, n)), el("option", { value: "" }, "My own mix"));
+    $("#director-pick").onchange = e => e.target.value && send("director", { id: e.target.value });
+    for (const [k, name] of [["initiative", "Starts ideas"], ["risk", "Takes risks"], ["memory", "Brings back my ideas"], ["space", "Leaves me space"]])
+      $("#dials").append(el("label", {}, name, el("input", { type: "range", min: 0, max: 100, step: 5, "data-dial": k, onchange: e => send("director", { set: { [k]: +e.target.value } }) })));
+  }
+  const keys = Object.keys(d);
+  $("#director-pick").value = Object.keys(S.director_of).find(k => S.director_of[k].every((v, i) => v === d[keys[i]])) || "";
+  document.querySelectorAll("[data-dial]").forEach(i => { if (!i.matches(":active")) i.value = d[i.dataset.dial]; });
+}
+
+function drawLeader() {
+  const a = S.ai || {};
+  drawDirector();
+  $("#ai").checked = !!a.on;
+  $("#leader").hidden = !a.on || S.playing === "stopped";
+  $("#leader").textContent = a.say ? `AI: “${a.say}”` : "AI: listening.";
+  $("#ai-spent").textContent = a.on || a.calls ? `Today: ${a.calls} ${a.calls === 1 ? "request" : "requests"}, about ${(a.usd * 100).toFixed(2)} cents. It stops at $${a.cap.toFixed(2)} a day.` : "";
 }
 
 function drawInputs() {
@@ -400,19 +596,23 @@ function drawInputs() {
   $("#input").value = S.input == null ? "auto" : S.input === "" ? "" : "=" + S.input;
   $("#remote").checked = S.remote;
   $("#listening").textContent = S.piano ? "to your piano" : "no piano connected";
+  $("#you-play").textContent = S.piano ? S.piano.replace(/ MIDI Output$/, "") : "no piano connected";
+  $("#logic-piano").hidden = !S.logic;
+  $("#logic-piano").textContent = S.logic_piano === false ? "Logic piano off" : "Logic piano on";
+  $("#logic-piano").setAttribute("aria-pressed", S.logic_piano !== false);
+  const inLogic = S.strips.some(s => s.out === "logic");
+  $("#all-out").hidden = !S.logic;
+  $("#all-out").textContent = inLogic ? "Everyone on the built-in sounds" : "Bass and drums back to Logic";
+  $("#all-out").onclick = () => send("outs", { to: inLogic ? "synth" : "logic" });
   const toLogic = S.strips.filter(s => s.out === "logic").map(s => s.name);
   $("#outs").textContent = !S.logic ? "Logic is not open, so everything plays its built-in sound." : toLogic.length ? `In Logic: ${toLogic.join(", ")}. The rest plays its built-in sound.` : "Everything plays its built-in sound.";
 }
 
 // ---------------------------------------------------------------- you and the band
 
-const BASS = { two: "in two", broken: "broken up", walk: "walking", pedal: "on a pedal", groove: "in the groove" }, DRUMS = { brushes: "brushes", ride: "on the ride", hats: "on the hats", groove: "in the groove", stir: "stirring" };
 function heard(m) {
   energy.push([m.heat, m.energy]);
   if (energy.length > 64) energy.shift();
-  const say = [`Bass ${BASS[m.bass] || m.bass}`, `drums ${DRUMS[m.drums] || m.drums}`];
-  if (m.ending) say.push("taking it home"); else if (m.solo) say.push("your drummer solos"); else if (m.fill) say.push("fill coming"); else if (m.hits) say.push("catching your accents");
-  $("#mind").textContent = say.join(", ") + ".";
   drawEnergy();
 }
 function drawEnergy() {
@@ -476,9 +676,9 @@ function drawList() {
   $("#finder").hidden = tab === "styles";
   $("#filters").hidden = tab !== "songs";
   if (tab === "songs") {
-    const st = $("#by-style").value, k = $("#by-key").value;
-    const got = lib.songbook.filter(s => fits(s[0], s[1], s[2]) && (!st || s[4] === st) && (!k || s[3] === k));
-    if (!words.length && !st && !k && !only && lib.recent.length) {
+    const st = $("#by-style").value, k = $("#by-key").value, book = $("#by-book").value;
+    const got = lib.songbook.filter(s => fits(s[0], s[1], s[2]) && (!st || s[4] === st) && (!k || s[3] === k) && (!book || s[7].includes(book)));
+    if (!words.length && !st && !k && !book && !only && lib.recent.length) {
       const known = Object.fromEntries(lib.songbook.map(s => [s[0], s])), r = lib.recent.map(i => known[i]).filter(Boolean).slice(0, 4);
       if (r.length) out.push(el("h4", {}, "Lately"), ...r.map(s => row(s[0], s[1], s[2], s[3])));
     }
@@ -561,7 +761,7 @@ function follow() {
   if (want !== hereEl) {
     hereEl?.classList.remove("here");
     hereEl = want;
-    if (want) { want.classList.add("here"); const c = $("#chart"), top = want.offsetTop - c.offsetTop; if (top < c.scrollTop || top + want.offsetHeight * 2 > c.scrollTop + c.clientHeight) c.scrollTo({ top: top - c.clientHeight * .28, behavior: "smooth" }); }
+    if (want) { want.classList.add("here"); reveal(want); }
   }
   if (want && times[i + 1]) $(".sweep", want).style.transform = `scaleX(${Math.min(1, (t - times[i]) / (times[i + 1] - times[i]))})`;
 }
@@ -587,7 +787,7 @@ async function adding(ask) {
   try {
     const got = await ask();
     if (got.kind === "listening") { job = got.job; listening({ job, step: "fetching", text: "Opening it" }); return; }
-    if (got.kind === "saved") { out.replaceChildren(el("p", {}, `${got.songs.length} ${got.songs.length === 1 ? "song" : "songs"} added to Mine.`)); send("load", { id: got.songs[0] }); setTab("mine"); }
+    if (got.kind === "saved") { out.replaceChildren(el("p", {}, `${got.songs.length} ${got.songs.length === 1 ? "song" : "songs"} added to Mine.${got.failed.length ? ` Could not read: ${got.failed.join(", ")}.` : ""}`)); send("load", { id: got.songs[0] }); setTab("mine"); }
     if (got.kind === "chords") {
       const saved = await api("/api/songs", { title: "New song", bars: got.bars, marks: got.marks, key: got.key, minor: got.minor });
       send("load", { id: saved.id });
@@ -691,7 +891,7 @@ function wire() {
   $("#tabs").onclick = e => e.target.dataset.tab && setTab(e.target.dataset.tab);
   $("#views").onclick = e => { const v = e.target.dataset.view; if (v) setView(v); };
   $("#search").oninput = drawList;
-  $("#by-style").onchange = $("#by-key").onchange = drawList;
+  $("#by-style").onchange = $("#by-key").onchange = $("#by-book").onchange = drawList;
   $("#by-star").onclick = e => { e.target.setAttribute("aria-pressed", e.target.getAttribute("aria-pressed") !== "true"); drawList(); };
   $("#play").onclick = () => send("toggle");
   $("#tap").onpointerdown = () => send("tap");
@@ -730,11 +930,27 @@ function wire() {
     const f = e.dataTransfer.files[0], t = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
     if (f) addFile(f); else if (t) { $("#paste").value = t; addText(); }
   });
+  $("#listen").onchange = e => { guess = null; send("listen", { on: e.target.checked }); };
+  $("#talk").onsubmit = e => { e.preventDefault(); const t = $("#talk-text").value.trim(); if (t && !$("#talk-go").disabled) { send("talk", { text: t }); $("#talk-text").value = ""; } };
+  $("#talk-undo").onclick = () => send("undo_talk");
+  $("#talk-last").onclick = () => { folded = false; drawTalk(); };
+  addEventListener("pointerdown", e => { if (!folded && !e.target.closest("#talk")) { folded = true; drawTalk(); } });
+  $("#talk-fold").onclick = () => { folded = !folded; drawTalk(); };
+  $("#ai").onchange = e => send("ai", { on: e.target.checked });
+  $("#panic").onclick = () => send("panic");
+  document.querySelectorAll("#mode button").forEach(b => { b.onclick = () => send("mode", { to: b.dataset.mode }); });
+  $("#logic-piano").onclick = () => send("logic_piano", { on: S.logic_piano === false });
+  $("#record").onchange = e => send("record", { on: e.target.checked });
+  $("#fine").open = localStorage.getItem("fine") === "1";
+  $("#fine").ontoggle = () => localStorage.setItem("fine", $("#fine").open ? "1" : "");
+  $("#save-take").onclick = () => send("save_take");
   addEventListener("keydown", e => {
+    if (e.key === "Escape" && !document.querySelector("dialog[open]") && !(e.target.id === "search" && e.target.value)) { send("panic"); return; }
     if (e.metaKey || e.ctrlKey || e.altKey || document.querySelector("dialog[open]") || e.target.matches("input:not([type=range]):not([type=checkbox]), textarea, select")) return;
     const act = {
       " ": () => send("toggle"), ArrowUp: () => send("tempo", { bpm: S.bpm + 2 }), ArrowDown: () => send("tempo", { bpm: S.bpm - 2 }),
-      "[": () => send("shift", { by: S.shift - 1 }), "]": () => send("shift", { by: S.shift + 1 }), t: () => send("tap"),
+      "[": () => send("shift", { by: S.shift - 1 }), "]": () => send("shift", { by: S.shift + 1 }), t: () => send("tap"), k: () => send("save_take"),
+      j: () => send("mode", { to: { chart: "jam", jam: "free", free: "chart" }[S.mode] }), m: () => S.logic && send("logic_piano", { on: S.logic_piano === false }),
       "/": () => { setView("library"); if (tab === "styles") setTab("songs"); $("#search").focus(); $("#search").select(); }, l: () => S.loop && send("loop"), a: openAdder, e: () => edit(S.song.id),
     }[e.key];
     if (act) { e.preventDefault(); act(); }
@@ -758,8 +974,11 @@ function wire() {
 }
 
 lib = await api("/api/library");
+$("#trio-pick").onchange = ev => send("trio", { id: ev.target.value });
+$("#study-go").onclick = learnTrio;
 genres = Object.fromEntries(lib.genres.map(g => [g.id, g]));
 starred = new Set(lib.favourites);
+$("#by-book").append(el("option", { value: "" }, "Every playlist"), ...[...new Set(lib.songbook.flatMap(s => s[7]))].map(b => el("option", { value: b }, b)));
 $("#by-style").append(el("option", { value: "" }, "Any style"), ...[...new Set(lib.songbook.map(s => s[4]))].filter(Boolean).sort().map(s => el("option", { value: s }, s)));
 $("#by-key").append(el("option", { value: "" }, "Any key"), ...[...new Set(lib.songbook.map(s => s[3]))].sort().map(s => el("option", { value: s }, pretty(s).replace("m", " minor"))));
 makeKeys();

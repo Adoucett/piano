@@ -50,16 +50,22 @@ class Unheard(Exception):
 # ----- getting the sound --------------------------------------------------------------
 
 def fetch(url: str, folder: Path) -> tuple[Path, dict]:
-    tool = shutil.which("yt-dlp") or next((p for p in ("/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/Library/Frameworks/Python.framework/Versions/3.12/bin/yt-dlp")
+    venv_yt = Path(sys.executable).with_name("yt-dlp")
+    tool = (str(venv_yt) if venv_yt.exists() else None) or shutil.which("yt-dlp") or next((p for p in ("/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/Library/Frameworks/Python.framework/Versions/3.12/bin/yt-dlp")
                                           if Path(p).exists()), None)
     if tool is None:
         raise Unheard("yt-dlp is not installed, so links cannot be opened. An audio file still works.")
     say(step="fetching", text="Getting the sound")
-    got = subprocess.run([tool, "--no-playlist", "--no-warnings", "--quiet", "--no-simulate", "--print-json", "--no-part", "--socket-timeout", "20",
-                          "--match-filter", f"!is_live & duration <? {LONGEST_S}", "-f", "bestaudio[abr<=160]/bestaudio/best",
-                          "--max-filesize", "300M", "-o", str(folder / "sound.%(ext)s"), "--", url],
-                         capture_output=True, text=True, timeout=600)
-    files = [f for f in folder.iterdir() if f.name.startswith("sound.")]
+    node = shutil.which("node") or next((p for p in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if Path(p).exists()), None)
+    js = ["--js-runtimes", f"node:{node}"] if node else []
+    order = ([tool, "--no-playlist", "--no-warnings", "--quiet", "--no-simulate", "--print-json", "--no-part", "--socket-timeout", "20",
+                          *js, "--match-filter", f"!is_live & duration <? {LONGEST_S}", "-f", "bestaudio[abr<=160]/bestaudio/best",
+                          "--max-filesize", "300M", "-o", str(folder / "sound.%(ext)s"), "--", url])
+    for attempt in range(2):                     # YouTube now and then refuses once
+        got = subprocess.run(order, capture_output=True, text=True, timeout=600)
+        files = [f for f in folder.iterdir() if f.name.startswith("sound.")]
+        if files or got.returncode == 0:
+            break
     if not files:
         error = next((x for x in reversed(got.stderr.splitlines()) if "ERROR" in x), "")
         error = re.sub(r"^ERROR:\s*(\[[^\]]*\]\s*)?([\w-]+:\s*)?", "", error)
@@ -152,10 +158,10 @@ def beats_of(on: np.ndarray, bpm: float, tight: float = 300) -> np.ndarray:
 
 # ----- notes ------------------------------------------------------------------------------
 
-def notes(x: np.ndarray) -> np.ndarray:
-    """How strongly each semitone from LOW to HIGH sounds, a row every STEP samples."""
-    window, frames = np.hanning(FFT).astype(np.float32), _frames(x, FFT, STEP)
-    freq = np.fft.rfftfreq(FFT, 1 / SR)
+def notes(x: np.ndarray, step: int = STEP, size: int = FFT) -> np.ndarray:
+    """How strongly each semitone from LOW to HIGH sounds, a row every ``step`` samples."""
+    window, frames = np.hanning(size).astype(np.float32), _frames(x, size, step)
+    freq = np.fft.rfftfreq(size, 1 / SR)
     low, high = np.searchsorted(freq, (36, 4200))
     spec = np.concatenate([np.abs(np.fft.rfft(frames[i:i + 512] * window, axis=1))[:, low:high] for i in range(0, len(frames), 512)])
     f = freq[low:high]
@@ -165,7 +171,7 @@ def notes(x: np.ndarray) -> np.ndarray:
     around = np.lib.stride_tricks.sliding_window_view(np.pad(spec, ((0, 0), (12, 12)), "edge"), 25, axis=1)[:, 1:-1].mean(-1)
     peak &= spec[:, 1:-1] > 1.6 * around
     shift = np.where(peak, 0.5 * (a - c) / (a - 2 * b + c - 1e-12), 0)
-    exact = 69 + 12 * np.log2((f[1:-1] + np.clip(shift, -.5, .5) * SR / FFT) / 440)
+    exact = 69 + 12 * np.log2((f[1:-1] + np.clip(shift, -.5, .5) * SR / size) / 440)
     power = np.where(peak, np.sqrt(spec[:, 1:-1]), 0)
     # Tuning: where between the semitones the peaks lie.
     turn = np.angle((power * np.exp(2j * np.pi * exact)).sum()) / (2 * np.pi)
@@ -181,8 +187,57 @@ def notes(x: np.ndarray) -> np.ndarray:
     for up, share in ((12, .35), (19, .45), (24, .25), (28, .25)):
         clean[:, up:] -= share * out[:, :-up]
     clean = np.maximum(0, clean)[:, :HIGH - LOW]
-    loud = np.convolve(clean.sum(1), np.ones(21) / 21, "same")[:, None]
+    loud = np.convolve(clean.sum(1), np.ones(k := 21 * STEP // step) / k, "same")[:, None]
     return clean / (loud + 1e-6)
+
+
+MELODY = dict(size=2048, below=0.7, high=0.0, rest=0.35, move=0.6, rise=1.3)      # chosen on his own takes, where the notes are known
+
+
+def melody_of(x: np.ndarray, on: np.ndarray, size: int, below: float, high: float, rest: float, move: float, rise: float) -> list[list[float]]:
+    """The top line, as well as it can be told from sound alone: [second, pitch, seconds long].
+    Notes begin where new sound does, on a key that has just grown louder."""
+    step, low = 512, 57
+    rows = notes(x, step, size)[:, low - LOW:89 - LOW]
+    rows = np.minimum(rows / (np.percentile(rows[rows > 0], 95) + 1e-9), 1.5)
+    starts = np.flatnonzero((on[1:-1] > 0.5) & (on[1:-1] >= on[:-2]) & (on[1:-1] > on[2:])) + 1
+    starts = [s for i, s in enumerate(starts) if i == 0 or s - starts[i - 1] >= 5]
+    lag = size // (4 * step)
+    level, grew = [], []
+    for s, z in zip(starts, [*starts[1:], len(on)]):
+        i = s * HOP // step
+        j = min(len(rows), max(i + lag + 1, min(z * HOP // step, i + lag + 10)))
+        now = rows[i + lag:j]
+        now = np.median(now, 0) if len(now) else np.zeros(rows.shape[1])
+        was = rows[max(0, i - lag - 3):max(1, i - lag)].mean(0)
+        level.append(now)
+        grew.append(np.clip((now - was / rise) * 2, 0, 1))
+    level, grew = np.array(level), np.array(grew)
+    new = level * grew
+    above = np.maximum.accumulate(new[:, ::-1], 1)[:, ::-1]
+    fit = new - below * np.c_[above[:, 1:], np.zeros(len(new))] + high * np.arange(new.shape[1]) * (new > 0.05)
+    n = fit.shape[1]
+    keys = np.arange(n)
+    cost = move * 0.02 * np.abs(keys[:, None] - keys[None])      # lines move by step more than by leap
+    total, came = fit[0].copy(), []
+    for f in fit[1:]:
+        z = total[:, None] - cost
+        best = z.argmax(0)
+        came.append(best)
+        total = z[best, keys] + f
+    path = [int(total.argmax())]
+    for c in came[::-1]:
+        path.append(int(c[path[-1]]))
+    out = []
+    for i, k in enumerate(path[::-1]):
+        if new[i, k] < rest:
+            continue
+        a = starts[i] * HOP / SR
+        if out:
+            out[-1][2] = round(min(out[-1][2], a - out[-1][0]), 3)
+        gone = np.flatnonzero(rows[int(a * SR / step) + lag:, k] < 0.3 * level[i, k])
+        out.append([round(a, 3), int(k) + low, round(max(0.08, min(3.0, (gone[0] + lag) * step / SR if len(gone) else 3.0)), 3)])
+    return out
 
 
 def per_beat(rows: np.ndarray, beats: np.ndarray) -> np.ndarray:
@@ -274,6 +329,19 @@ def in_double_time(p: np.ndarray, bpm: float, chorus: int) -> bool:
     return bool(max(np.mean(changes % 2), 1 - np.mean(changes % 2)) > 0.9)
 
 
+def swing_of(on: np.ndarray, beats: np.ndarray) -> float | None:
+    """Where the off-beats land inside the beat: 0.5 straight, 0.67 triplets. None if there are too few."""
+    grid = np.arange(0.38, 0.80, 0.01)
+    at = np.interp(beats[:-1, None] + grid * np.diff(beats)[:, None], np.arange(len(on)), on)
+    top = at.argmax(1)
+    strong = (at.max(1) > max(0.6, 0.35 * float(np.median(on[beats])))) & (top > 0) & (top < len(grid) - 1)
+    if strong.sum() < 16:
+        return None
+    places = np.histogram(grid[top[strong]], np.arange(0.375, 0.80, 0.01), weights=np.minimum(at.max(1)[strong], 4))[0]
+    smooth = np.convolve(places, np.hanning(9), "same")
+    return round(float(grid[smooth[8:36].argmax() + 8]), 2)
+
+
 def hear(x: np.ndarray, progress=lambda **k: None, ear: Ear | None = None) -> dict:
     ear = ear or Ear()
     progress(step="beats", text="Finding the beat")
@@ -318,7 +386,9 @@ def hear(x: np.ndarray, progress=lambda **k: None, ear: Ear | None = None) -> di
     bars = [a if a == b else f"{a} {b}" for a, b in zip(names[::2], names[1::2])]
     times = [round(float(t) * HOP / SR, 3) for t in beats[::meter][:n]]
     sure = float(np.exp(fit[np.arange(len(p)), p]).mean())
-    return {"bpm": int(round(60 / seconds(beats))), "meter": meter, "bars": bars[:len(times)], "times": times, "chorus": length, "sure": sure}
+    return {"bpm": int(round(60 / seconds(beats))), "meter": meter, "bars": bars[:len(times)], "times": times, "chorus": length, "sure": sure, "swing": swing_of(on, beats),
+            # the same if it turns out to be counted twice too fast, by which beat is the first
+            "swing_half": [swing_of(on, beats[i::2]) for i in (0, 1)], "melody": melody_of(x, on, **MELODY), "beats": [round(float(b) * HOP / SR, 3) for b in beats]}
 
 
 def song_from(h: dict, title: str, source: dict, artist: str = "") -> dict:
@@ -328,7 +398,7 @@ def song_from(h: dict, title: str, source: dict, artist: str = "") -> dict:
     bars = [" ".join(_respell(c, plain, minor) for c in b.split()) for b in h["bars"]]
     return {"title": title, "composer": artist, "bars": bars, "marks": {str(i): "" for i in range(0, len(bars), 8)}, "key": plain, "minor": minor,
             "bpm": h["bpm"], "meter": h["meter"], "bar_times": h["times"], "source": source,
-            "genre": "jazz-waltz" if h["meter"] == 3 else "ballad" if h["bpm"] < 85 else "medium-swing", "sure": round(h["sure"], 2), "chorus": h["chorus"]}
+            "genre": "jazz-waltz" if h["meter"] == 3 else "ballad" if h["bpm"] < 85 else "medium-swing", "sure": round(h["sure"], 2), "chorus": h["chorus"], "swing": h.get("swing"), "swing_half": h.get("swing_half"), "melody": h.get("melody"), "beats": h.get("beats")}
 
 
 def _respell(symbol: str, key: str, minor: bool) -> str:

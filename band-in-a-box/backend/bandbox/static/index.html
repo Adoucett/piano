@@ -27,6 +27,7 @@
         <button id="by-star" aria-pressed="false" aria-label="Only starred songs" title="Only starred songs">★</button>
       </div>
       <div id="filters">
+        <select id="by-book" aria-label="Filter by playlist"></select>
         <select id="by-style" aria-label="Filter by style"></select>
         <select id="by-key" aria-label="Filter by key"></select>
       </div>
@@ -51,22 +52,53 @@
         <button id="edit" class="quiet">Edit</button>
       </div>
     </header>
+    <div id="alarm" role="alert" hidden></div>
+    <form id="talk" aria-label="Talk to the band">
+      <div id="talk-lines" role="log" hidden></div>
+      <div id="talk-row"><input id="talk-text" maxlength="600" autocomplete="off" placeholder="Talk to the band: “Blackbird, Brad Mehldau trio”, or paste a YouTube link" aria-label="Talk to the band" title="Goes to Google's Gemini with the band's settings and every note you played lately.">
+      <button id="talk-undo" type="button" class="quiet" hidden>Undo</button><button id="talk-fold" type="button" class="quiet" hidden>Hide</button><button class="ink" id="talk-go">Send</button></div>
+      <p id="talk-last" role="status" hidden></p>
+    </form>
+    <div id="mode" role="radiogroup" aria-label="How the band plays with you">
+      <button role="radio" data-mode="chart">Play the chart</button>
+      <button role="radio" data-mode="jam">Jam on this tune</button>
+      <button role="radio" data-mode="free">Free jam</button>
+      <p id="mode-says" aria-live="off"></p>
+    </div>
     <section id="recording" hidden></section>
     <div id="loopbar" hidden></div>
     <div id="chart" aria-label="Chart"></div>
+    <div id="people" aria-label="What each musician is doing"><p id="along"></p><p id="leader" aria-live="polite" hidden></p><div id="cards"></div></div>
     <div id="keys" aria-hidden="true"></div>
   </main>
 
   <aside id="booth" aria-label="Mix and feel">
     <section>
       <header><h3>The band</h3><button id="reset-mix" class="quiet">Reset</button></header>
+      <div id="you"><span></span><b>You</b><small id="you-play"></small><button id="logic-piano" title="The piano inside Logic (M). Off: you hear only the Nord itself."></button></div>
+      <div id="trio" hidden>
+        <label for="trio-pick">Bass and drums</label>
+        <select id="trio-pick"></select>
+        <p id="trio-about"></p>
+        <details id="study">
+          <summary>Learn a bass player from records</summary>
+          <p>Paste links to trio recordings you like, one on each line. It measures how the bass plays and keeps only those numbers. The sound is deleted.</p>
+          <textarea id="study-links" rows="3" aria-label="Links to recordings" placeholder="https://"></textarea>
+          <input id="study-name" maxlength="40" aria-label="Name for this trio" placeholder="Name for this trio">
+          <button id="study-go">Learn</button>
+          <p id="study-says" role="status"></p>
+        </details>
+      </div>
       <div id="strips"></div>
       <label class="fader" id="master"><span>All</span><input type="range" min="0" max="1" step="0.01" id="level" aria-label="Level of the whole band"></label>
     </section>
     <section>
-      <header><h3>Feel</h3><button id="reset-feel" class="quiet">Reset</button></header>
-      <div id="knobs"></div>
-      <div id="choices"></div>
+      <details id="fine">
+        <summary><h3>Fine tuning</h3></summary>
+        <button id="reset-feel" class="quiet">Reset the knobs</button>
+        <div id="knobs"></div>
+        <div id="choices"></div>
+      </details>
     </section>
     <section>
       <header><h3>Listening</h3><span id="listening"></span></header>
@@ -77,7 +109,18 @@
       <header><h3>Piano</h3></header>
       <select id="input" aria-label="Which keyboard the band follows"></select>
       <label class="check"><input type="checkbox" id="remote"> Lowest key starts and stops the band</label>
+      <label class="check"><input type="checkbox" id="record"> Record everything I play, to learn from</label>
       <p id="outs"></p>
+      <button id="all-out" class="quiet"></button>
+      <label class="check" title="Every eight bars every note you played goes to Google's Gemini, with timing, touch and pedal, and what the band played under it. It then suggests where the band could go and starts ideas of its own."><input type="checkbox" id="ai"> AI bandleader: Gemini steers the band</label>
+      <div id="director" hidden>
+        <select id="director-pick" aria-label="What kind of bandleader"></select>
+        <div id="dials"></div>
+        <details id="ai-log"><summary>What it decided</summary><ol></ol></details>
+      </div>
+      <p id="ai-spent"></p>
+      <label class="check" title="Experimental. It only guesses: the band, the chart and the key are never touched."><input type="checkbox" id="listen"> Guess what I am playing (experimental)</label>
+      <div id="guess" aria-live="polite" hidden></div>
     </section>
   </aside>
 </div>
@@ -98,6 +141,9 @@
     <label>Every chorus <select id="cycle"><option value="off">same key</option><option value="fourths">up a fourth</option><option value="half-steps">up a half step</option><option value="whole-steps">up a whole step</option><option value="minor-thirds">up a minor third</option></select></label>
     <label>and <select id="climb"><option value="0">same tempo</option><option value="2">2 faster</option><option value="4">4 faster</option><option value="8">8 faster</option><option value="-4">4 slower</option></select></label>
   </div>
+  <span id="rec" title="Everything you play is written to data/bandbox/sessions" hidden></span>
+  <button id="save-take" class="quiet" title="Keep the last five minutes: your playing and the band's (K)">Save take</button>
+  <button id="panic" class="quiet" title="Silence everything now (Esc)">Panic</button>
   <button id="dock" class="quiet" hidden title="A small window that stays on top of Logic">Sidecar</button>
 </footer>
 

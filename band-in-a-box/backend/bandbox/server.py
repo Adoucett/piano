@@ -6,6 +6,7 @@ browser can send requests to localhost, so where a request comes from is checked
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -23,7 +24,8 @@ from fastapi.staticfiles import StaticFiles
 
 from ..analysis import ireal
 from ..engine.genres import GENRES
-from . import songs
+from ..engine.musician import PERSONALITIES, TRIOS
+from . import playlists, songs
 from .arrange import CYCLES
 from .sounds import KITS, SOUNDS
 from .studio import CHOICES, RANGES, Studio
@@ -61,6 +63,7 @@ def _drum_steps(g) -> dict:
 
 def make_app(studio: Studio) -> FastAPI:
     jobs: dict[str, asyncio.Task] = {}
+    version = hashlib.sha1(b"".join(p.read_bytes() for p in sorted((HERE / "static").glob("*.*")))).hexdigest()[:12]
 
     @asynccontextmanager
     async def life(_: FastAPI):
@@ -96,6 +99,8 @@ def make_app(studio: Studio) -> FastAPI:
             "genres": [{"id": g.id, "name": g.name, "family": g.family, "about": g.about, "bpm": g.bpm, "colour": g.colour, "drums": _drum_steps(g), "low": g.low, "high": g.high,
                         "parts": ["Bass", "Drums", *(p.name for p in g.parts)]} for g in GENRES.values()],
             "for_style": songs.FOR_STYLE, "ranges": RANGES, "choices": CHOICES, "cycles": list(CYCLES), "sounds": SOUNDS, "kits": KITS,
+            "players": {kind: [{"id": k, "name": p.name, "about": p.about} for k, p in all_.items()] for kind, all_ in PERSONALITIES.items()},
+            "trios": [{"id": k, "name": t.name, "about": t.about, "bass": t.bass, "drums": t.drums} for k, t in TRIOS.items()],
         }
 
     def _mine() -> list[dict]:
@@ -143,12 +148,14 @@ def make_app(studio: Studio) -> FastAPI:
         text = str((await request.json()).get("text", "")).strip()
         if text.startswith(("irealb://", "irealbook://")):
             made = []
-            for t in ireal.parse_irealpro_url(text)[:2000]:
+            tunes, failed = playlists.read(text) if text.startswith("irealb://") else (ireal.parse_irealpro_url(text), [])
+            for t in tunes[:2000]:
                 made.append(studio.library.save(songs.from_standard(t, "") | {"id": "", "source": {"kind": "ireal"}}))
             if not made:
                 raise songs.SongError("There are no songs in that iReal link.")
             _tell_mine()
-            return {"kind": "saved", "songs": [s["id"] for s in made]}
+            failed += [t.title for t in tunes[2000:]]
+            return {"kind": "saved", "songs": [s["id"] for s in made], "failed": failed}
         if text.lower().startswith(("http://", "https://", "www.", "youtube.com", "youtu.be")):
             url = text.split()[0]
             url = url if "://" in url else "https://" + url
@@ -219,6 +226,48 @@ def make_app(studio: Studio) -> FastAPI:
             if folder is not None:
                 shutil.rmtree(folder, ignore_errors=True)
 
+    @app.post("/api/study")
+    async def study(request: Request) -> dict:
+        """Learn how a bass player goes about it, from links he chose. Keeps numbers, never sound."""
+        c = await request.json()
+        links = [u if "://" in u else "https://" + u for u in str(c.get("links", "")).split()][:12]
+        if not links or any(urlparse(u).scheme not in ("http", "https") or urlparse(u).hostname in (None, *(() if studio.settings.get("test_links") else LOCAL)) for u in links):
+            raise songs.SongError("Paste one or more links to recordings, one on each line.")
+        if c.get("base", "mehldau") not in TRIOS:
+            raise songs.SongError("There is no such trio to start from.")
+        if "study" in jobs:
+            raise songs.SongError("One set of records at a time, please.")
+        jobs["study"] = asyncio.create_task(_study(links, str(c.get("base", "mehldau")), str(c.get("name", ""))[:40]))
+        jobs["study"].add_done_callback(lambda _: jobs.pop("study", None))
+        return {"kind": "studying", "of": len(links)}
+
+    async def _study(links: list[str], base: str, name: str) -> None:
+        tell, p, done = (lambda **k: studio.tell({"type": "studying", **k})), None, False
+        try:
+            p = await asyncio.create_subprocess_exec(
+                "nice", sys.executable, "-m", "backend.bandbox.study", f"--base={base}", f"--name={name}", "--", *links, cwd=songs.ROOT, limit=2**24,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            async for line in p.stdout:
+                got = json.loads(line)
+                if "learned" in got:
+                    trio = got["learned"]
+                    failed = trio.pop("failed", [])
+                    tell(step="done", id=studio.learn(trio), name=trio["name"], about=trio["about"], failed=failed)
+                    done = True
+                elif "problem" in got:
+                    tell(step="failed", text=got["problem"])
+                    done = True
+                else:
+                    tell(**got)
+            if not done:
+                tell(step="failed", text="It stopped before it was finished.")
+        except Exception as exc:  # noqa: BLE001
+            log.exception("studying")
+            tell(step="failed", text=f"That did not work: {exc}")
+        finally:
+            if p is not None and p.returncode is None:
+                p.terminate()
+
     def _from_recording(heard: dict) -> dict:
         """Save what was heard, and with it the songbook's own chart if it has the tune."""
         song = studio.library.save({k: heard[k] for k in ("title", "composer", "bars", "marks", "key", "minor", "bpm", "meter", "bar_times", "source")}
@@ -256,7 +305,9 @@ def make_app(studio: Studio) -> FastAPI:
                 await ws.send_text(json.dumps(await out.get()))
 
         studio.listeners.add(listener)
+        listener({"type": "hello", "version": version})      # a window from before an update reloads itself
         listener(studio.state())
+        listener({"type": "talk_all", "lines": list(studio.talk.said), "log": list(studio.leader.log)})
         sender = asyncio.create_task(send())
         try:
             while True:

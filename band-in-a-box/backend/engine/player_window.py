@@ -24,8 +24,7 @@ CHORD_MAX_S = 0.090      # ... as long as the whole chord fits in this
 SWING_RANGE = (0.46, 0.74)
 MAX_LAG = 0.08           # beats; further off the grid than this, off-beats say nothing about swing
 KEEP_BEATS = 32.0
-HELD_COUNTS = 4.0        # beats a held key counts as sounding (also covers a lost note-off)
-PEDAL_COUNTS = 3.0
+RING_S = 12.0            # seconds a note let go under the pedal is still heard (an estimate)
 LOW_HAND = 52            # keys below this are in the bass player's way
 
 
@@ -80,7 +79,8 @@ class PlayerWindow:
         self._attacks.clear()
         self._t0: float | None = None
         self._beat0, self._spb = 0.0, 0.5
-        self._held: dict[int, float] = {}
+        self._held: dict[int, float] = {}        # keys down now, and when they were struck
+        self._ringing: dict[int, float] = {}     # let go, but caught by the pedal
         self._pedal = False
         self._last_off = float("-inf")
         self._usual, self._spread, self._heard = self._touch, 11.0, 0
@@ -88,20 +88,29 @@ class PlayerWindow:
     # ----- input ----------------------------------------------------------
 
     def feed(self, ev: dict) -> None:
-        """Take one listener event (notes and the sustain pedal; the rest is ignored)."""
-        if self._t0 is None:
-            return
-        kind, beat = ev.get("kind"), self.beat_at(ev["t_perf"])
-        if kind == "note_on":
-            self.add(beat, int(ev["velocity"]), ev.get("pitch"))
-            if ev.get("pitch") is not None:
-                self._held[ev["pitch"]] = beat
-        elif kind == "note_off":
+        """Take one listener event. Besides notes and the pedal there are two of our own:
+        ``state`` says what was already down when listening began, ``gone`` that the
+        piano was unplugged, so no note-off will come for what it held."""
+        kind, t = ev.get("kind"), ev["t_perf"]
+        beat = None if self._t0 is None else self.beat_at(t)
+        if kind == "note_on" and int(ev["velocity"]) > 0:
+            pitch = ev.get("pitch")
+            if beat is not None:
+                self.add(beat, int(ev["velocity"]), pitch)
+            if pitch is not None:
+                self._held[pitch] = t
+                self._ringing.pop(pitch, None)
+        elif kind in ("note_on", "note_off"):        # a note-on of velocity 0 is a note-off
             self.release(beat, ev.get("pitch"))
         elif kind == "sustain":
-            if self._pedal and not ev.get("pressed") and not self._held:
-                self._last_off = beat
             self._pedal = bool(ev.get("pressed"))
+            if not self._pedal and self._ringing:
+                self._ringing.clear()
+                self._went_quiet(beat)
+        elif kind == "state":
+            self._held, self._pedal = dict(ev["keys"]), bool(ev["pedal"])
+        elif kind == "gone" or (kind == "cc" and ev.get("controller") in (120, 123)):
+            self.let_go(beat)
 
     def add(self, beat: float, velocity: int, pitch: int | None = None) -> None:
         a = self._attacks
@@ -117,8 +126,25 @@ class PlayerWindow:
         while a and a[0].beat < beat - KEEP_BEATS:
             a.popleft()
 
-    def release(self, beat: float, pitch: int | None) -> None:
-        if self._held.pop(pitch, None) is not None and not self._held and not self._pedal:
+    def release(self, beat: float | None, pitch: int | None) -> None:
+        struck = self._held.pop(pitch, None)
+        if struck is None:
+            return
+        if self._pedal:
+            self._ringing[pitch] = struck
+        self._went_quiet(beat)
+
+    def let_go(self, beat: float | None) -> None:
+        """Nothing is held any more, whatever we were told before."""
+        was = bool(self._held or self._ringing)
+        self._held.clear()
+        self._ringing.clear()
+        self._pedal = False
+        if was:
+            self._went_quiet(beat)
+
+    def _went_quiet(self, beat: float | None) -> None:
+        if beat is not None and not self._held and not self._ringing:
             self._last_off = beat
 
     def _learn(self, velocity: int) -> None:
@@ -169,14 +195,30 @@ class PlayerWindow:
         return [a for a in self._attacks if start <= a.beat < end]
 
     def silence(self, now: float) -> float:
-        """Beats since anything sounded; 0 while a key or the pedal holds a note."""
+        """Beats since anything sounded; 0 while a key is down, however long, or
+        while the pedal keeps notes ringing. A lost note-off is not guessed at here:
+        :meth:`let_go` clears it when the piano goes away."""
+        if self._held:
+            return 0.0
+        faded = float("-inf")
+        if self._ringing:                            # the strings die away under a pedal held for good
+            faded = self.beat_at(max(self._ringing.values()) + RING_S)
+            if now < faded:
+                return 0.0
         last = self.last_attack(now)
         if last is None:
             return float("inf")
-        gap = now - last.beat
-        if any(now - b < HELD_COUNTS for b in self._held.values()) or (self._pedal and gap < PEDAL_COUNTS):
-            return 0.0
-        return max(0.0, min(gap, now - self._last_off))
+        return max(0.0, min(now - last.beat, now - max(self._last_off, faded)))
+
+    @property
+    def keys_held(self) -> tuple[int, ...]:
+        """Keys physically down."""
+        return tuple(sorted(self._held))
+
+    @property
+    def pedal_held(self) -> tuple[int, ...]:
+        """Notes let go of that the pedal keeps."""
+        return tuple(sorted(self._ringing))
 
     def is_accent(self, a: Attack, margin: float = 1.3) -> bool:
         """Does it stand out from the last four bars?"""

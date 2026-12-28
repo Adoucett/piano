@@ -7,21 +7,34 @@ Reads one JSON command a line on stdin, writes one JSON event a line on stdout::
     stop    now: false plays an ending first
     tempo   bpm          tweaks  ...        strip   slot, ...       strips  all of them
     level   value        climb   bpm to add every chorus             piano   port name, or "" for none
+    player  slot, who: the personality of one musician (``play`` takes them all, as ``players``)
+    learned id, trio: a trio learned from records, so that ``player`` can name it
+    logic_piano  on: whether the piano inside Logic, which the Nord plays directly, is heard
     remote  on: the lowest key of the piano starts and stops the band
+    panic   silence at once, whatever is going on
+
+Two kinds of things go out. What is only for show (``frame``, ``plan``) is left
+out when the app falls behind. What is recorded (``rec``) never is, short of
+running out of room, and then the recording says so.
 
 It ends when stdin closes, so it can never outlive the app.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import platform
 import queue
+import random
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
+from pathlib import Path
 from typing import Any
 
 from .. import live_band
@@ -29,17 +42,61 @@ from ..analysis.changes import parse_chord_symbol
 from ..engine import band_chart
 from ..engine.genres import DEFAULT, GENRES
 from ..engine.master_clock import MasterClock
+from ..engine.musician import personality, register
 from ..engine.player_window import PlayerWindow
 from ..engine.realtime import go_realtime
 from ..engine.style_reactive import BarHint, Intent, ReactiveBand, Tweaks
 from ..midi import ports
 from ..midi.input_listener import MidiInputListener
 from .arrange import bar_of
-from .mixer import Mixer, Strip, logic_is_running
+from .mixer import Mixer, Strip, logic_cpu, logic_is_running
+from .telling import Teller
 
 log = logging.getLogger(__name__)
 FRAME_S = 1 / 30                 # how often meters and keys are sent
 LOWEST_KEY = 21
+BEHIND = 200                     # messages waiting for the app before show ones are left out
+ROOM = 200_000                   # recorded items kept while the app does not take them: many minutes
+FROZEN = 220                     # percent of a processor: Logic plays the whole band on about 50
+BATCH = 2000                     # recorded items in one message: a line must stay readable
+
+
+# macOS tells only the thread that asked first about keyboards that come and go. So one thread asks, always.
+_midi = ThreadPoolExecutor(1, thread_name_prefix="midi")
+
+
+async def _ask_midi(question: Any) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(_midi, question)
+
+
+class Recorder:
+    """Everything worth keeping, numbered and stamped here, sent on in batches."""
+
+    def __init__(self, room: int = ROOM) -> None:
+        self.now = time.perf_counter
+        self.items: list[dict] = []
+        self.room, self._n, self._lost = room, 0, 0
+
+    def __call__(self, k: str, t: float | None = None, **data: Any) -> None:
+        n, self._n = self._n, self._n + 1        # a lost one leaves a gap in the numbers
+        if len(self.items) >= self.room:
+            self._lost += 1
+            return
+        self.items.append({"n": n, "k": k, "t": self.now() if t is None else t, **data})
+
+    def take(self) -> list[dict]:
+        out, self.items = self.items[:BATCH], self.items[BATCH:]
+        if self._lost:                           # there is room again
+            lost, self._lost = self._lost, 0
+            self("lost", count=lost)
+        return out
+
+
+def _code_version() -> str:
+    """Which code played: takes are only repeated note for note by the same."""
+    here = Path(__file__).resolve().parents[1]
+    files = sorted([*(here / "engine").glob("*.py"), *(here / "bandbox").glob("*.py")])
+    return hashlib.sha1(b"".join(f.read_bytes() for f in files)).hexdigest()[:12]
 
 
 class Piano:
@@ -51,6 +108,9 @@ class Piano:
 
     def __init__(self, on_event) -> None:
         self.on_event = on_event
+        self._down: dict[int, float] = {}        # what is held, so a band that comes in knows
+        self._pedal = False
+        self.now = time.perf_counter
         self.wanted: str | None = None           # None: a Nord if there is one, "": none
         self.name = ""
         self._listener: MidiInputListener | None = None
@@ -59,6 +119,8 @@ class Piano:
 
     async def start(self, loop, band_queue) -> bool:
         self._band = band_queue
+        if self._down or self._pedal:
+            band_queue.put_nowait({"kind": "state", "t_perf": self.now(), "keys": dict(self._down), "pedal": self._pedal})
         return True
 
     async def stop(self) -> None:
@@ -66,16 +128,28 @@ class Piano:
 
     async def pass_on(self) -> None:
         while True:
-            ev = await self._queue.get()
-            if self._band is not None:
-                self._band.put_nowait(ev)
-            self.on_event(ev)
+            self.hand_on(await self._queue.get())
+
+    def hand_on(self, ev: dict) -> None:
+        kind = ev["kind"]
+        if kind == "note_on":
+            self._down[ev["pitch"]] = ev["t_perf"]
+        elif kind == "note_off":
+            self._down.pop(ev["pitch"], None)
+        elif kind == "sustain":
+            self._pedal = ev["pressed"]
+        if self._band is not None:
+            self._band.put_nowait(ev)
+        self.on_event(ev | {"keys": list(self._down)} if kind == "gone" else ev)
+        if kind == "gone":
+            self._down.clear()
+            self._pedal = False
 
     async def watch(self, tell) -> None:
         """Find the piano, and find it again when it is switched off and on."""
         shown = None
         while True:
-            names = await asyncio.to_thread(ports.list_inputs)
+            names = await _ask_midi(ports.list_inputs)
             names = [n for n in names if "live band" not in n.lower()]
             nord = next((n for n in names if "nord" in n.lower()), "")
             want = nord if self.wanted is None else self.wanted
@@ -85,9 +159,10 @@ class Piano:
                 if self._listener is not None:
                     await self._listener.stop()
                     self._listener = None
+                    self._queue.put_nowait({"kind": "gone", "t_perf": self.now()})
                 self.name = ""
                 if want:
-                    listener = MidiInputListener(want)
+                    listener = MidiInputListener(want, keep_raw=True)
                     if await listener.start(asyncio.get_running_loop(), self._queue):
                         self._listener, self.name = listener, want
             state = (self.name, tuple(names))
@@ -102,7 +177,9 @@ class BandProcess:
         self.out: queue.SimpleQueue = queue.SimpleQueue()
         self.pulses: dict[str, int] = {}
         self.keys: list[list[int]] = []
+        self.rec = Recorder()
         self.mixer = Mixer(self._note)
+        self.mixer.on_sent = self._sent
         self.mixer.silent = os.environ.get("BANDBOX_SILENT") == "1"
         self.piano = Piano(self._heard)
         self.window = PlayerWindow(76)
@@ -118,17 +195,27 @@ class BandProcess:
         self.task: asyncio.Task | None = None
         self._stop: asyncio.Event | None = None
         self.landing = False                     # playing an ending
+        self.teller = Teller()
 
     # ----- telling the app ------------------------------------------------------------
 
     def tell(self, ev: str, **data: Any) -> None:
-        self.out.put(json.dumps({"ev": ev, **data}))
+        self.out.put({"ev": ev, **data})         # made into text by the thread that writes it
+
+    def show(self, ev: str, **data: Any) -> bool:
+        """Only to look at: better late never than late."""
+        if self.out.qsize() < BEHIND:
+            self.tell(ev, **data)
+            return True
+        return False
 
     def write_out(self) -> None:
         while True:
-            line = self.out.get()
+            message = self.out.get()
+            if message is None:
+                return
             try:
-                sys.stdout.write(line + "\n")
+                sys.stdout.write(json.dumps(message) + "\n")
                 sys.stdout.flush()
             except (OSError, ValueError):
                 return
@@ -136,8 +223,26 @@ class BandProcess:
     def _note(self, slot: str, velocity: int) -> None:
         self.pulses[slot] = max(velocity, self.pulses.get(slot, 0))
 
+    def _sent(self, what: str, slot: str, pitch: int, velocity: int, where: tuple[str, int, int] | None) -> None:
+        """What really left for Logic or the built-in sounds, or was muted on the way."""
+        uid = self.clock.sounding_uid if self.clock else 0
+        if where is None:
+            self.rec("dropped", id=uid, why="muted")
+        elif what == "on":
+            self.rec("on", slot=slot, pitch=pitch, vel=velocity, out=where[0], ch=where[1], key=where[2], id=uid or None)
+        else:
+            self.rec("off", slot=slot, pitch=pitch, out=where[0], ch=where[1], key=where[2])
+
+    def _traced(self, kind: str, **data: Any) -> None:
+        self.rec(kind, **data, **({"rev": self.revision} if kind == "bar" else {}))
+
     def _heard(self, ev: dict) -> None:
         kind = ev.get("kind")
+        if "raw" in ev:
+            self.rec("in", ev["t_perf"], raw=ev["raw"])
+        elif kind == "gone":
+            self.rec("in_lost", ev["t_perf"])
+            self.keys += [[p, 0] for p in ev["keys"]]
         if kind == "note_on":
             if self.remote and ev["pitch"] == LOWEST_KEY:
                 self.tell("remote")
@@ -149,14 +254,32 @@ class BandProcess:
     async def frames(self) -> None:
         while True:
             await asyncio.sleep(FRAME_S)
+            self.flush()
             if self.pulses or self.keys:
-                self.tell("frame", hits=self.pulses, keys=self.keys)
-                self.pulses, self.keys = {}, []
+                if self.show("frame", hits=self.pulses, keys=self.keys):
+                    self.pulses, self.keys = {}, []
+                else:                                # a key let go of must not stay lit
+                    self.keys = [[p, v] for p, v in dict(self.keys).items()]
+
+    def flush(self) -> None:
+        while self.rec.items and self.out.qsize() < 10 * BEHIND:
+            self.tell("rec", items=self.rec.take())
 
     def on_bar(self, it: Intent) -> None:            # written about a beat before it sounds
-        f = it.feel
-        self.tell("plan", bar=it.bar_idx, rev=self.revision, heat=round(it.heat, 3), busy=round(it.busy, 3), swing=round(it.swing, 3),
-                  bass=it.bass, drums=it.drums, fill=it.fill, ending=it.ending, solo=bool(it.solo), hits=len(it.hits),
+        f, band = it.feel, self.band
+        people, chords, along, away = {}, [], "", False
+        if band is not None:
+            try:                                     # words for the page must never cost a bar of music
+                people, along = self.teller.people(band, it), self.teller.band(it)
+                chords = band.chords_of(it.bar_idx)
+                bars = self.song.get("bars") or [""]
+                away = bool(chords) and chords != bars[it.bar_idx % len(bars)].split()
+            except Exception:  # noqa: BLE001
+                log.exception("telling")
+        self.show("plan", bar=it.bar_idx, people=people, along=along, chords=chords, away=away, rev=self.revision,
+                  heat=round(it.heat, 3), busy=round(it.busy, 3), swing=round(it.swing, 3),
+                  bass=it.bass, drums=it.drums, fill=it.fill, ending=it.ending, solo=bool(it.solo), hits=len(it.hits), heard=it.heard, idea=it.idea,
+                  said=[list(x) for x in (band.said if band else ())], rests=round(min(99.0, band.rests), 1) if band else 99.0, spots=sorted(it.his_spots),
                   touch=None if f.loudness is None else round(f.loudness, 1), density=round(f.density, 1),
                   energy=None if f.loudness is None else round(self.window.energy_of(f.loudness), 2))
 
@@ -193,8 +316,10 @@ class BandProcess:
         genre = GENRES.get(c["genre"], GENRES[DEFAULT])
         self.mixer.set_strips([Strip(**s) for s in c["strips"]])
         self.mixer.set_gain(genre, c.get("level", 0.85))
+        self.mixer.reopen()
         problem = self.mixer.open()
         if problem:
+            self.rec("stopped")
             self.tell("problem", text=problem)
             self.tell("stopped", rev=c["rev"])
             return
@@ -202,8 +327,10 @@ class BandProcess:
         self.revision = c["rev"]
         self.climb = int(c.get("climb") or 0)
         self._set_tweaks(c["tweaks"])
-        self.band = ReactiveBand(self.window, chart.hints, on_bar=self.on_bar, genre=genre, tweaks=self.tweaks, chorus=c["chorus"])
-        self._stop, self.landing = asyncio.Event(), False
+        self.band = ReactiveBand(self.window, chart.hints, on_bar=self.on_bar, genre=genre, tweaks=self.tweaks, chorus=c["chorus"], seed=c["seed"],
+                                 personalities={slot: personality(slot, who) for slot, who in c.get("players", {}).items()},
+                                 present=self.mixer.present)
+        self._stop, self.landing, self.teller = asyncio.Event(), False, Teller()
 
         def ready(clock: MasterClock) -> None:
             self.clock = clock
@@ -212,15 +339,15 @@ class BandProcess:
             try:
                 await live_band.play(chart, self.mixer, self.piano, self.window, self.band, bpm=self.bpm, count_in=int(c["count_in"]),
                                      max_bars=c.get("last"), stop=self._stop, start_bar=int(c.get("at") or 0),
-                                     clock_options={"on_bar_start": self.on_bar_start, "on_count_in": self.on_count_in}, on_clock=ready)
+                                     clock_options={"on_bar_start": self.on_bar_start, "on_count_in": self.on_count_in, "trace": self._traced}, on_clock=ready)
             except Exception as exc:  # noqa: BLE001 - say so, and be ready for the next tune
                 log.exception("the band stopped")
                 self.tell("problem", text=f"The band stopped: {exc}")
             finally:
-                stats = self.clock.stats if self.clock else None
-                late = sorted(stats.late_ms) if stats else []
+                timing = self.clock.stats.summary() if self.clock else {}
                 self.clock = self.band = None
-                self.tell("stopped", rev=self.revision, late=round(late[int(0.99 * (len(late) - 1))], 2) if late else None)
+                self.rec("stopped", timing=timing)
+                self.tell("stopped", rev=self.revision, late=timing.get("late_p99"), timing=timing)
 
         self.task = asyncio.create_task(run())
         self.tell("playing", rev=self.revision)
@@ -243,6 +370,20 @@ class BandProcess:
         self.clock.set_max_bars(c.get("last"))
         self.clock.seek(int(c["at"]))
         self.revision = c["rev"]
+        if self.landing:                             # still on its way to an ending
+            self._land(self.clock)
+
+    async def panic(self) -> None:
+        self.mixer.panic()
+        self.rec("panic")
+        await self.halt(now=True)
+        self.mixer.panic()                           # and what slipped out while stopping
+
+    async def _prepare(self, outs: set[str]) -> str | None:
+        """Open an output without holding up the beat."""
+        if self.mixer.silent or self.clock is None:
+            return None
+        return await asyncio.to_thread(self.mixer.prepare, outs)
 
     async def halt(self, now: bool) -> None:
         if self.task is None or self.task.done():
@@ -268,8 +409,14 @@ class BandProcess:
         clock.finish()
 
     async def obey(self, c: dict) -> None:
-        op = c.pop("op")
+        op = c["op"]
         if op == "play":
+            c.setdefault("seed", random.SystemRandom().getrandbits(32))
+        self.rec("cmd", c=dict(c))
+        del c["op"]
+        if op == "panic":
+            await self.panic()
+        elif op == "play":
             await self.play(c)
         elif op == "chart":
             self.chart(c)
@@ -281,11 +428,18 @@ class BandProcess:
                 self.clock.set_bpm(self.bpm)
         elif op == "tweaks":
             self._set_tweaks(c)
+        elif op == "player":
+            if self.band:                            # otherwise the next "play" brings it
+                self.band.set_personality(c["slot"], personality(c["slot"], c["who"]))
+        elif op == "learned":                        # a trio learned from records: known from now on
+            register(c["id"], c["trio"])
         elif op == "strip":
-            problem = self.mixer.update(c.pop("slot"), **c)
+            problem = await self._prepare({c["out"]}) if "out" in c else None
+            problem = self.mixer.update(c.pop("slot"), **c) or problem
             if problem:
                 self.tell("problem", text=problem)
         elif op == "strips":
+            await self._prepare({s["out"] for s in c["strips"]})
             problem = self.mixer.set_strips([Strip(**s) for s in c["strips"]])
             if problem:
                 self.tell("problem", text=problem)
@@ -293,6 +447,10 @@ class BandProcess:
             genre = self.band.genre if self.band else None
             if genre:
                 self.mixer.set_gain(genre, float(c["value"]))
+        elif op == "logic_piano":
+            problem = self.mixer.set_logic_piano(bool(c["on"]))
+            if problem:
+                self.tell("problem", text=problem)
         elif op == "climb":
             self.climb = int(c["bpm"])
         elif op == "piano":
@@ -304,15 +462,22 @@ class BandProcess:
 
     def _found(self, name: str, names: list[str]) -> None:
         self.tweaks.drive = self.drive or not name
+        if name:
+            self.rec("in_open", name=name)
         self.tell("piano", name=name, inputs=names)
 
     async def look_for_logic(self) -> None:
-        was = None
+        """Is Logic open, and is it still alive? Its sound can hang while the program looks
+        fine: then it burns several processors for nothing and stays silent."""
+        was, hot = None, 0
         while True:
-            now = await asyncio.to_thread(logic_is_running)
-            if now != was:
-                was = now
-                self.tell("logic", on=now)
+            now = await _ask_midi(logic_is_running)
+            hot = hot + 1 if now and await asyncio.to_thread(logic_cpu) > FROZEN else 0
+            if (now, hot >= 4) != was:
+                was = (now, hot >= 4)
+                self.tell("logic", on=now, frozen=hot >= 4)
+            if now:
+                self.mixer.remind_logic()
             await asyncio.sleep(3)
 
     async def main(self) -> None:
@@ -321,14 +486,18 @@ class BandProcess:
 
         def read() -> None:
             for line in sys.stdin:
+                if '"op": "panic"' in line:          # ahead of anything still waiting its turn
+                    loop.call_soon_threadsafe(self.mixer.panic)
                 loop.call_soon_threadsafe(commands.put_nowait, line)
             loop.call_soon_threadsafe(commands.put_nowait, None)
 
-        threading.Thread(target=self.write_out, daemon=True).start()
+        writer = threading.Thread(target=self.write_out, daemon=True)
+        writer.start()
         threading.Thread(target=read, daemon=True).start()
-        go_realtime()
+        self.rec("epoch", wall=time.time(), code=_code_version(), python=platform.python_version(), silent=self.mixer.silent)
+        realtime = go_realtime()
         helpers = [asyncio.create_task(x) for x in (self.piano.pass_on(), self.piano.watch(self._found), self.frames(), self.look_for_logic())]
-        self.tell("ready")
+        self.tell("ready", realtime=realtime)
         while (line := await commands.get()) is not None:
             try:
                 await self.obey(json.loads(line))
@@ -339,6 +508,9 @@ class BandProcess:
         for t in helpers:
             t.cancel()
         self.mixer.shut_down()
+        self.flush()
+        self.out.put(None)
+        await asyncio.to_thread(writer.join, 1.0)
 
 
 if __name__ == "__main__":

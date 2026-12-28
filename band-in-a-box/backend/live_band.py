@@ -116,6 +116,7 @@ async def play(
         elif echo_piano and ev["kind"] == "note_off":
             output.off("piano", ev["pitch"])
         window.feed(ev)
+        band.hear(ev)                        # Jam Mode listens here too; a no-op unless following
         if ev["kind"] == "note_on" and window.grid is not None:
             beat = window.beat_at(ev["t_perf"])
             attack = window.last_attack(beat)
@@ -132,6 +133,7 @@ async def play(
                 await listener.start(loop, queue)
                 say(f"     {name} is back")
             elif not gone and not there:
+                window.feed({"kind": "gone", "t_perf": time.perf_counter()})
                 say(f"     lost {name}: the band plays on, plug it back in")
             gone = not there
 

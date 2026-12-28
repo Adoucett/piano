@@ -191,3 +191,13 @@ thread with sending notes, so a slow one could delay a note.
 
 Keep the 32 styles in Python, but check them when they load. A separate style file format
 is worth it only when people who do not code want to write styles.
+
+## Band in a Box: the AI and recordings
+
+None of this runs in the band process, and nothing that plays waits for it.
+
+- [`talk.py`](band-in-a-box/backend/bandbox/talk.py): a typed request or a YouTube link becomes checked changes to the same controls the page has, at the next four bars, with undo.
+- [`leader.py`](band-in-a-box/backend/bandbox/leader.py): every phrase, a report of the pianist's notes ([`hearing.py`](band-in-a-box/backend/bandbox/hearing.py)) goes to Gemini; the answer steers the next phrase and may start an idea ([`ideas.py`](band-in-a-box/backend/engine/ideas.py)).
+- [`director/`](band-in-a-box/backend/director): the Gemini calls, each in a process of its own. The key comes from the macOS Keychain or `GEMINI_API_KEY`, never from a file.
+- [`listen.py`](band-in-a-box/backend/bandbox/listen.py) and [`recording.py`](band-in-a-box/backend/bandbox/recording.py): tempo, chords, swing and melody from sound, laid along the written chart. [`playalong.py`](band-in-a-box/backend/bandbox/playalong.py) rehearses with a recording in silence.
+- Tests: `BANDBOX_SILENT=1 python -m pytest backend/tests`, run from `band-in-a-box/`; no network, no MIDI. What was measured and what is open: [`IMPLEMENTATION_LOG.md`](band-in-a-box/IMPLEMENTATION_LOG.md).

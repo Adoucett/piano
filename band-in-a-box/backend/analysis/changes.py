@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 from . import scales
 
@@ -48,6 +49,7 @@ class ParsedChord:
         return s
 
 
+@lru_cache(maxsize=4096)
 def parse_chord_symbol(text: str) -> ParsedChord | None:
     """Parse a chord symbol string into ParsedChord. Returns None if unparseable.
 

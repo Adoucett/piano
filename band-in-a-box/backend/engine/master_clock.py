@@ -31,7 +31,7 @@ import itertools
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
@@ -54,6 +54,14 @@ _TOO_LATE_S = 0.06
 _CHECK: Any = object()
 # Further behind than this (laptop slept, debugger), restart the grid from now.
 _MAX_BEHIND_S = 0.25
+# A note this close to the barline belongs to the downbeat.
+_REWRITE_S = 0.012               # room between two notes to write a bar again
+_DOWNBEAT_MS = 40
+
+
+def _perf(loop: asyncio.AbstractEventLoop) -> float:
+    """perf_counter, or the pretended one of a loop that only pretends to wait."""
+    return getattr(loop, "perf_counter", time.perf_counter)()
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +185,29 @@ class ClockStats:
     """Recent timing, for reports: how late notes left, how long bars took to write."""
     late_ms: deque[float] = field(default_factory=lambda: deque(maxlen=50_000))
     build_ms: deque[float] = field(default_factory=lambda: deque(maxlen=5_000))
+    skipped: int = 0             # drum strokes left out because they were too late
+    restarts: int = 0            # times the grid had to start again after a stall
+    rewritten: int = 0           # bars written ahead and then changed
+
+    def summary(self) -> dict[str, float | int]:
+        out: dict[str, float | int] = {"notes": len(self.late_ms), "skipped": self.skipped,
+                                       "restarts": self.restarts, "rewritten": self.rewritten}
+        for name, xs in (("late", sorted(self.late_ms)), ("build", sorted(self.build_ms))):
+            if xs:
+                at = lambda q: round(xs[min(len(xs) - 1, int(q * len(xs)))], 3)
+                out |= {f"{name}_p50": at(.5), f"{name}_p95": at(.95), f"{name}_p99": at(.99), f"{name}_max": round(xs[-1], 3)}
+        return out
+
+
+@dataclass
+class _Ahead:
+    """The next bar, written before its barline. Until then it is only a proposal:
+    a change of tempo, chart or style takes it back, except what has sounded."""
+    key: tuple
+    events: list[StyleEvent]
+    undo: Callable[[], None] | None = None
+    held_back: list[StyleEvent] = field(default_factory=list)    # pickups kept, a change was waiting
+    sounded: list[tuple[StyleEvent, int]] = field(default_factory=list)      # pickups out, and the key sent
 
 
 # ---------------------------------------------------------------------------
@@ -212,12 +243,17 @@ class MasterClock:
         count_in_keys: tuple[int, int] = (35, 42),
         on_part_on: Callable[[str, int, int], None] | None = None,
         on_part_off: Callable[[str, int], None] | None = None,
+        trace: Callable[..., None] | None = None,
     ) -> None:
         """``styles`` adds style objects known only to this clock, looked up
         before the built-in ones. ``player`` is kept on the clock's beat grid.
         ``count_in_keys`` are the drum keys for downbeat and other beats.
         ``on_part_on(kind, pitch, velocity)`` and ``on_part_off(kind, pitch)`` take
-        notes for any other instrument a style names; without them those play as drums."""
+        notes for any other instrument a style names; without them those play as drums.
+        ``trace(kind, **data)`` hears what was planned, dropped and why; it must be quick."""
+        self._trace = trace
+        self._uids = itertools.count(1)
+        self.sounding_uid = 0        # the planned note now being sent
         self._on_piano_on = on_piano_on
         self._on_piano_off = on_piano_off
         self._on_bass_on = on_bass_on
@@ -495,7 +531,7 @@ class MasterClock:
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
         next_start: float | None = None      # where the grid puts the next barline
-        prepared: tuple[tuple, list[StyleEvent]] | None = None
+        ahead: _Ahead | None = None
         order = itertools.count()            # keeps heap entries comparable
         carried: list[tuple[float, int, StyleEvent | None]] = []    # added late, for the next bar
         try:
@@ -505,15 +541,15 @@ class MasterClock:
                 # Only ever play once per start().
                 self._count_in_bars = 0
                 # Write the first bar during the last click, so it starts on time.
-                prepared = (self._bar_key(self._bar_idx), self._build_bar(self._bar_idx, 0.0))
+                ahead = self._write_ahead(self._bar_idx, 0.0, next_start) or _Ahead((), [])
                 # A pickup (negative offset) sounds before the downbeat.
-                pickup = min((e.t_offset_ms for e in prepared[1]), default=0)
+                pickup = min((e.t_offset_ms for e in ahead.events), default=0)
                 await self._wait_until(loop, next_start + min(0, pickup) / 1000.0)
 
             while not self._stop_event.is_set():
+                self._apply_pending()
                 if self._max_bars is not None and self._bar_idx >= self._max_bars:
                     return
-                self._apply_pending()
 
                 if not self._bars and not self._form_bars:
                     return
@@ -529,6 +565,7 @@ class MasterClock:
                 spb = 60.0 / max(20, int(self._bpm))
                 now = loop.time()
                 if next_start is None or now - next_start > _MAX_BEHIND_S:
+                    self.stats.restarts += next_start is not None
                     next_start = now
                 bar_start, bar_end = next_start, next_start + bpb * spb
                 next_start = bar_end
@@ -536,11 +573,19 @@ class MasterClock:
 
                 await self._announce_bar(bar_chords, form_bar, bpb)
 
-                if prepared is not None and prepared[0] == self._bar_key(self._bar_idx):
-                    events = prepared[1]
+                if self._trace is not None:
+                    self._trace("bar", bar=self._bar_idx, spb=spb, meter=bpb, beat=self._beat, at=self._stamp(loop, bar_start))
+                if ahead is not None and ahead.key == self._bar_key(self._bar_idx):
+                    events = ahead.events + ahead.held_back
                 else:
-                    events = self._build_bar(self._bar_idx, self._beat)
-                prepared = None
+                    if ahead is not None:
+                        self._take_back(ahead)
+                    events = self._build_bar(self._bar_idx, self._beat, bar_start)
+                    if ahead is not None:
+                        events = self._reconcile(events, ahead.sounded)
+                ahead = None
+                stale: set[int] = set()      # those of a version that was taken back
+                pickups: set[int] = set()    # queue numbers of the next bar's early notes
 
                 # One time-ordered queue; None marks "write the next bar now".
                 queue: list[tuple[float, int, StyleEvent | None]] = carried
@@ -559,12 +604,13 @@ class MasterClock:
                 heapq.heapify(queue)
 
                 while queue:
-                    target, _, ev = heapq.heappop(queue)
+                    target, number, ev = heapq.heappop(queue)
                     await self._wait_until(loop, target)
                     if self._stop_event.is_set():
                         return
                     if ev is _CHECK:
-                        for e in self._ask(style.checkpoint, self._beat + (target - bar_start) / spb) or ():
+                        added = self._ask(style.checkpoint, self._beat + (target - bar_start) / spb) or ()
+                        for e in self._planned(added, target, self._bar_idx):
                             at = target + e.t_offset_ms / 1000.0
                             if at < bar_end:
                                 heapq.heappush(queue, (at, next(order), e))
@@ -572,31 +618,52 @@ class MasterClock:
                                 carried.append((at, next(order), e))
                         continue
                     if ev is not None:
+                        early = number in pickups or number in stale
+                        if early and (number not in pickups or ahead.key != self._key_after(self._bar_idx + 1)):
+                            if number in pickups:
+                                ahead.held_back.append(ev)   # its bar is about to be written again
+                            continue
                         if ev.channel_kind == "drums" and loop.time() - target > _TOO_LATE_S:
+                            self.stats.skipped += 1
+                            self._dropped(ev, "late")
                             continue             # after a stall, catch up without a burst
                         if hasattr(style, "shape"):
                             # The last word on a note is had just before it sounds.
-                            ev = self._ask(style.shape, ev, self._beat + (target - bar_start) / spb, default=ev)
-                            if ev is None:
+                            shaped = self._ask(style.shape, ev, self._beat + (target - bar_start) / spb, default=ev)
+                            if shaped is None:
+                                self._dropped(ev, "shaped")
                                 continue
+                            ev = shaped
                         self.stats.late_ms.append((loop.time() - target) * 1000.0)
                         self._dispatch(ev)
+                        if early:
+                            ahead.sounded.append((ev, self._key_of(ev)))
+                        # A change since the next bar was written: write it again as soon as
+                        # there is a gap between notes, not at the barline.
+                        gap = (queue[0][0] if queue else bar_end) - loop.time()
+                        if ahead is None or gap < _REWRITE_S or ahead.key == self._key_after(self._bar_idx + 1):
+                            continue
+                    heard = ahead.sounded if ahead is not None else []
+                    if ahead is not None:
+                        ahead.held_back += [e for _, n, e in queue if n in pickups]
+                        stale |= pickups
+                        pickups.clear()
+                        self._take_back(ahead)
+                    ahead = self._write_ahead(self._bar_idx + 1, self._beat + bpb, bar_end)
+                    if ahead is None:        # the tune ends here
+                        if heard:
+                            self._reconcile([], heard)
                         continue
-                    upcoming = self._bar_idx + 1
-                    last = self._max_bars is not None and upcoming >= self._max_bars
-                    if last or self._pending != _Pending():
-                        continue             # written at the barline, once changes are in
-                    ahead = self._build_bar(upcoming, self._beat + bpb)
+                    if heard:
+                        ahead.events = self._reconcile(ahead.events, heard, bar_end - loop.time())
+                        ahead.sounded = heard
                     # Notes played a hair early belong before the barline.
-                    for e in ahead:
+                    for e in ahead.events:
                         if e.t_offset_ms < 0:
-                            heapq.heappush(
-                                queue, (bar_end + e.t_offset_ms / 1000.0, next(order), e)
-                            )
-                    prepared = (
-                        self._bar_key(upcoming),
-                        [e for e in ahead if e.t_offset_ms >= 0],
-                    )
+                            n = next(order)
+                            pickups.add(n)
+                            heapq.heappush(queue, (bar_end + e.t_offset_ms / 1000.0, n, e))
+                    ahead.events = [e for e in ahead.events if e.t_offset_ms >= 0]
 
                 await self._wait_until(loop, bar_end)
                 self._bar_idx += 1
@@ -611,7 +678,8 @@ class MasterClock:
     def play_now(self, events: Iterable[StyleEvent]) -> None:
         """Sound notes this instant (from the loop thread, while playing)."""
         if self.is_playing:
-            for ev in events:
+            loop = asyncio.get_running_loop()
+            for ev in self._planned(events, loop.time(), self._bar_idx):
                 self._dispatch(ev)
 
     def finish(self) -> None:
@@ -622,7 +690,91 @@ class MasterClock:
 
     @property
     def next_unwritten(self) -> int:
+        p = self._pending
+        if p.next_bar_idx is not None:           # about to jump: what was written goes
+            return p.next_bar_idx
+        if p.bars is not None:
+            return 0
         return max(self._bar_idx, self._written) + 1
+
+    # ----- a bar ahead, and taking it back -----------------------------------
+
+    def _after_changes(self, upcoming: int, do: Callable[[int], Any]) -> Any:
+        """``do(bar)`` with the changes now waiting for the barline already made.
+        ``bar`` is ``upcoming``, or wherever they lead instead."""
+        p = self._pending
+        if p == _Pending():
+            return do(upcoming)
+        was = {k: getattr(self, k) for k in ("_bpm", "_style", "_voicing", "_bars", "_song_form", "_form_bars", "_bar_idx", "_beats_per_bar", "_transpose")}
+        self._pending, self._bar_idx = replace(p), upcoming
+        try:
+            self._apply_pending()
+            return do(self._bar_idx)
+        finally:
+            self._pending = p
+            for k, v in was.items():
+                setattr(self, k, v)
+
+    def _write_ahead(self, upcoming: int, start_beat: float, at: float) -> _Ahead | None:
+        """The bar after this one, as it will be if nothing (more) changes; None if there is none."""
+        def write(bar_idx: int) -> _Ahead | None:
+            if self._max_bars is not None and bar_idx >= self._max_bars:
+                return None
+            save = getattr(self._style_object(), "save", None)
+            undo = self._ask(save) if save is not None else None
+            return _Ahead(self._bar_key(bar_idx), self._build_bar(bar_idx, start_beat, at), undo)
+        return self._after_changes(upcoming, write)
+
+    def _key_after(self, upcoming: int) -> tuple:
+        return self._after_changes(upcoming, self._bar_key)
+
+    def _take_back(self, ahead: _Ahead) -> None:
+        """The bar written ahead will not be played: the style forgets having written it."""
+        self.stats.rewritten += 1
+        if ahead.undo is not None:
+            self._ask(ahead.undo)
+        for ev in ahead.events + ahead.held_back:
+            self._dropped(ev, "cancelled")
+
+    def _reconcile(self, events: list[StyleEvent], sounded: list[tuple[StyleEvent, int]], early: float = 0.0) -> list[StyleEvent]:
+        """A pickup of the bar that was taken back may be ringing already. Where the
+        new bar wants the same thing on its downbeat, the one we heard is it; where it
+        wants something else, the old note makes way. ``early``: seconds left to the barline."""
+        out, stand_in = list(events), []
+        for old, key in sounded:
+            layer = getattr(old, "layer", "")
+            twin = next((e for e in out if e.t_offset_ms < _DOWNBEAT_MS and e.channel_kind == old.channel_kind
+                         and (self._key_of(e) == key or layer == "swirl" == getattr(e, "layer", ""))), None)
+            if twin is None:
+                self._release(old.channel_kind, key)
+                continue
+            out.remove(twin)
+            self._dropped(twin, "sounded already")
+            self._ring_on(old.channel_kind, key, early + (twin.t_offset_ms + twin.duration_ms) / 1000.0)
+            stand_in.append((old, key))
+        sounded[:] = stand_in                    # should the bar change again, these count for it
+        return out
+
+    def _planned(self, events: Iterable[StyleEvent], start: float, bar_idx: int) -> list[StyleEvent]:
+        """Number the notes and tell the recorder, if there is one."""
+        if self._trace is None:
+            return list(events)
+        loop, out = asyncio.get_running_loop(), []
+        for ev in events:
+            ev = replace(ev, uid=next(self._uids))
+            out.append(ev)
+            self._trace("planned", id=ev.uid, slot=ev.channel_kind, pitch=ev.pitch, vel=ev.velocity, bar=bar_idx,
+                        at=self._stamp(loop, start + ev.t_offset_ms / 1000.0), dur=ev.duration_ms / 1000.0, layer=getattr(ev, "layer", ""))
+        return out
+
+    def _dropped(self, ev: StyleEvent, why: str) -> None:
+        if self._trace is not None:
+            self._trace("dropped", id=ev.uid, why=why)
+
+    @staticmethod
+    def _stamp(loop: asyncio.AbstractEventLoop, at: float) -> float:
+        """Loop time as the piano's notes are stamped."""
+        return at + _perf(loop) - loop.time()
 
     # ----- helpers ---------------------------------------------------------
 
@@ -646,7 +798,7 @@ class MasterClock:
     ) -> None:
         if self._player is not None:
             # Note events are stamped with perf_counter; the grid is in loop time.
-            self._player.set_grid(at + time.perf_counter() - loop.time(), beat, spb)
+            self._player.set_grid(self._stamp(loop, at), beat, spb)
 
     def _style_object(self) -> Any:
         return self._styles.get(self._style) or get_style(self._style)
@@ -654,7 +806,8 @@ class MasterClock:
     def _bar_key(self, bar_idx: int) -> tuple:
         """What a written bar depends on; if this changed, it is written again."""
         return (bar_idx, self._style, self._bpm, self._beats_per_bar, self._voicing,
-                id(self._bars), id(self._form_bars))
+                id(self._bars), id(self._song_form), self._transpose,
+                self._max_bars is not None and bar_idx - self._max_bars >= -1 and bar_idx - self._max_bars)
 
     async def _announce_bar(
         self, bar_chords: list[ParsedChord], form_bar: FormBar | None, bpb: int,
@@ -692,7 +845,7 @@ class MasterClock:
                 log.debug("on_chord_change raised %s", exc)
             beat += beats
 
-    def _build_bar(self, bar_idx: int, start_beat: float) -> list[StyleEvent]:
+    def _build_bar(self, bar_idx: int, start_beat: float, at: float) -> list[StyleEvent]:
         """Ask the active style for one bar, offsets relative to its barline."""
         t0 = time.perf_counter()
         self._written = bar_idx
@@ -737,7 +890,7 @@ class MasterClock:
         except Exception as exc:  # noqa: BLE001
             log.warning("style %r raised %s; bar %d is incomplete", self._style, exc, bar_idx)
         self.stats.build_ms.append((time.perf_counter() - t0) * 1000.0)
-        return events
+        return self._planned(events, at, bar_idx)
 
     async def _do_count_in(self, loop: asyncio.AbstractEventLoop, n_bars: int) -> float:
         """Play N silent bars of clicks before the form starts.
@@ -809,6 +962,14 @@ class MasterClock:
             off(pitch)
         except Exception as exc:  # noqa: BLE001
             log.debug("note_off dispatch failed: %s", exc)
+
+    def _ring_on(self, kind: str, pitch: int, seconds: float) -> None:
+        """Move the note-off of a sounding note."""
+        held = self._sounding.get((kind, pitch))
+        if held is not None:
+            held[1].cancel()
+            timer = asyncio.get_running_loop().call_later(max(0.0, seconds), self._release, kind, pitch)
+            self._sounding[kind, pitch] = (held[0], timer)
 
     def _silence(self) -> None:
         """Send the note-off for everything still sounding, right now."""
@@ -908,8 +1069,13 @@ class MasterClock:
         if kind not in ("piano", "bass", "drums") and self._on_part_on is None:
             kind = "drums"
         if getattr(self._mute, kind, False):
+            self._dropped(ev, "muted")
             return
+        self.sounding_uid = ev.uid
+        self._strike(kind, self._key_of(ev), ev.velocity, ev.duration_ms / 1000.0)
+        self.sounding_uid = 0
+
+    def _key_of(self, ev: StyleEvent) -> int:
         # Percussion keys are instruments, not notes: never transpose them.
-        shift = 0 if kind in ("drums", "perc") else self._transpose
-        pitch = max(0, min(127, ev.pitch + shift))
-        self._strike(kind, pitch, ev.velocity, ev.duration_ms / 1000.0)
+        fixed = ev.channel_kind in ("drums", "perc") or ev.channel_kind not in ("piano", "bass") and self._on_part_on is None
+        return max(0, min(127, ev.pitch + (0 if fixed else self._transpose)))

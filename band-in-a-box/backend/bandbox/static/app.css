@@ -45,6 +45,7 @@ input[type=checkbox] { accent-color: var(--ink); }
 #finder { padding: 12px 16px 8px; display: grid; gap: 8px; }
 #ask { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
 #filters { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+#by-book { grid-column: 1 / -1; }
 #filters select { padding: 4px 6px; font-size: 13px; }
 #by-star { padding: 4px 10px; color: var(--soft); }
 #by-star[aria-pressed=true] { background: var(--ink); color: var(--ink-text); }
@@ -133,7 +134,53 @@ sup .sign { font-size: .9em; }
 #keys i.black.down { background: none; }
 #keys i.black.down::before { background: var(--ink); }
 
+/* ---- how it plays with you, and who does what ---- */
+#alarm { display: flex; gap: 14px; align-items: center; justify-content: space-between; margin: 0 24px 12px; padding: 10px 14px; border-radius: 6px; background: #5a1f17; color: #ffe3dc; font-weight: 600; }
+#mode { display: grid; grid-template-columns: repeat(3, auto) minmax(0, 1fr); align-items: center; margin: 0 24px 12px; }
+#mode button { border-radius: 0; padding: 8px 14px; font: 700 17px/1.1 var(--big); color: var(--soft); }
+#mode button:first-child { border-radius: 6px 0 0 6px; }
+#mode button:nth-of-type(3) { border-radius: 0 6px 6px 0; }
+#mode button[aria-checked=true] { background: var(--text); color: #14161a; }
+#mode-says { padding-left: 14px; color: var(--soft); min-height: 2.8em; display: flow-root; align-content: center; }
+#mode-says b { color: var(--text); font: 800 18px/1 var(--big); }
+[data-mode=free].playing .line { opacity: .3; }
+#people { flex: none; margin: 0 24px; padding: 10px 0 12px; }
+#along { color: var(--soft); min-height: 1.4em; margin-bottom: 8px; }
+#cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 18px; }
+.card { min-width: 0; display: grid; grid-template-rows: auto auto 2.7em auto; gap: 3px; }
+.card header { display: flex; gap: 7px; align-items: baseline; white-space: nowrap; overflow: hidden; }
+.card header b { font: 700 16px/1.15 var(--big); color: var(--ink); }
+.card header small { color: var(--soft); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.card .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--ink); flex: none; transform: scale(calc(.6 + var(--hit, 0) * .8)); opacity: calc(.45 + var(--hit, 0) * .55); }
+.card .does { font: 700 20px/1.1 var(--big); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .why { color: var(--soft); font-size: 12.5px; line-height: 1.3; overflow: hidden; }
+.card .level { height: 4px; border-radius: 2px; background: var(--desk-3); overflow: hidden; }
+.card .level i { display: block; height: 100%; width: 0; background: var(--ink); transition: width .3s; }
+.card.out .does { color: var(--soft); }
+#rec { color: var(--soft); font-size: 12.5px; white-space: nowrap; }
+#rec.on::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #ff5f4c; margin-right: 6px; }
+
 /* ---- mix and feel ---- */
+#you { display: grid; grid-template-columns: 26px auto minmax(0, 1fr) auto; gap: 3px 6px; align-items: center; padding: 2px 0 10px; }
+#you span { width: 10px; height: 10px; margin-left: 6px; border-radius: 50%; background: var(--text); }
+#you b { font: 700 17px/1.1 var(--big); }
+#you small { color: var(--soft); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#logic-piano { font-size: 12.5px; font-weight: 600; padding: 5px 9px; color: var(--soft); }
+#logic-piano[aria-pressed=true] { background: var(--text); color: #14161a; }
+#fine summary { cursor: pointer; display: flex; align-items: center; gap: 8px; list-style: none; }
+#fine summary::-webkit-details-marker { display: none; }
+#fine summary::before { content: ""; border: solid transparent; border-width: 5px 0 5px 8px; border-left-color: var(--soft); }
+#fine[open] summary::before { transform: rotate(90deg); }
+#reset-feel { margin: 10px 0 12px; padding: 3px 9px; font-size: 12.5px; }
+#all-out { margin-top: 8px; font-size: 13px; }
+#trio { padding: 4px 0 10px; }
+#trio > label { display: block; font-size: 13px; margin-bottom: 4px; }
+#trio select, #trio textarea, #trio input { width: 100%; font-size: 13px; }
+#trio p { font-size: 12px; margin: 5px 0; opacity: .8; }
+#trio summary { font-size: 12px; cursor: pointer; padding: 4px 0; }
+#trio textarea, #trio input { margin-bottom: 6px; }
+.strip .note { grid-column: 1 / 5; display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; margin: 4px 0; border-radius: 6px; background: var(--desk-3); font-size: 13px; }
+.strip .note p { flex: 1 1 100%; }
 #booth { background: var(--desk-2); overflow-y: auto; padding: 0 16px 20px; border-left: 1px solid #0c0d10; }
 #booth section { padding: 16px 0 14px; border-bottom: 1px solid var(--line); }
 #booth section:last-child { border: 0; }
@@ -155,6 +202,9 @@ sup .sign { font-size: .9em; }
 .strip input[type=range] { grid-column: 2 / 5; width: 100%; }
 .strip .more { grid-column: 2 / 5; display: grid; grid-template-columns: 1fr auto; gap: 6px; padding: 4px 0 6px; }
 .strip .more select { width: 100%; font-size: 13px; }
+.strip .name small { margin-left: 7px; font: 500 12.5px/1 var(--body); color: var(--soft); }
+.strip .more .who, .strip .more p { grid-column: 1 / 3; }
+.strip .more p { margin: 0 0 4px; font-size: 12.5px; line-height: 1.35; color: var(--soft); }
 .strip .more .stepper button { padding: 3px 8px; }
 .strip .more .stepper span { padding: 4px 2px; font-size: 12.5px; }
 .strip .more label { grid-column: 1 / 3; display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: var(--soft); }
@@ -185,6 +235,10 @@ sup .sign { font-size: .9em; }
 #play span { width: 0; height: 0; border: solid transparent; border-width: 12px 0 12px 19px; border-left-color: var(--ink-text); margin-left: 5px; }
 .playing #play span { width: 20px; height: 20px; border: 0; background: var(--ink-text); margin: 0; border-radius: 2px; }
 .ending #play { background: var(--text); }
+#guess { display: grid; gap: 6px; font-size: 13px; color: var(--soft); }
+#guess button { text-align: left; }
+#guess button[disabled] { opacity: .55; cursor: default; }
+#panic { color: #ff8f80; }
 #beats { display: flex; gap: 6px; }
 #beats i { width: 13px; height: 13px; border-radius: 50%; background: var(--desk-3); }
 #beats i.on { background: var(--ink); }
@@ -246,16 +300,50 @@ dialog .row input, dialog .row select { color: var(--text); font-size: 14px; wid
   #chart { margin: 0 8px; padding: 12px 10px 40px; }
   #keys { margin: 0 8px; height: 40px; }
   #recording, #loopbar { margin: 0 14px 10px; flex-wrap: wrap; }
+  #mode { margin: 0 14px 10px; grid-template-columns: repeat(3, 1fr); }
+  #mode button { padding: 8px 4px; font-size: 16px; }
+  #mode-says { grid-column: 1 / -1; padding: 6px 0 0; font-size: 13px; }
+  #alarm { margin: 0 14px 10px; }
+  #people { margin: 0 14px; padding: 8px 0; }
+  #cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; }
+  .card { grid-template-rows: auto auto auto auto; }
+  .card .why { white-space: nowrap; text-overflow: ellipsis; min-height: 1.3em; }
+  .card .does { font-size: 17px; }
   .bar { height: 58px; padding-left: 6px; }
   .few .bar { height: 104px; } .some .bar { height: 78px; }
   :not(.few):not(.some) > .line .chord { font-size: 25px; } :not(.few):not(.some) > .line .two .chord { font-size: 17px; } :not(.few):not(.some) > .line .many .chord { font-size: 13px; }
   .sleeves { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); }
   #transport { flex-wrap: wrap; padding: 10px 14px; gap: 10px 12px; }
   #now { min-width: 0; order: 1; } #now b { font-size: 34px; } #now i { font-size: 20px; }
-  #tempo-box { order: 2; } #practice { order: 4; width: 100%; display: none; } #dock { order: 3; }
+  #tempo-box { order: 2; } #practice { order: 4; width: 100%; display: none; } #dock, #save-take, #panic, #rec { order: 3; }
   [data-view=booth] #practice { display: flex; }
   #beats { gap: 4px; } #beats i { width: 10px; height: 10px; }
   #views { display: grid; grid-template-columns: repeat(3, 1fr); background: #0c0d10; padding: 0 8px 8px; gap: 6px; }
 }
 #views button.on { background: var(--text); color: #14161a; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+#leader { color: var(--soft); font-style: italic; margin: -4px 0 8px; }
+
+/* talking to the band */
+#talk { margin: 0 24px 10px; position: relative; flex: none; }
+#talk-last { margin: 5px 2px 0; color: var(--soft); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+#talk-row { display: flex; gap: 8px; align-items: center; }
+#talk-text { flex: 1; min-width: 0; font-size: 15px; padding: 8px 11px; }
+/* over the page, never pushing the chart away */
+#talk-lines { position: absolute; z-index: 5; top: 100%; left: 0; right: 0; max-height: 300px; overflow-y: auto; padding: 12px 14px 5px; background: var(--desk); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 12px 30px #0009; }
+#talk-lines p { margin: 0 0 7px; line-height: 1.35; }
+#talk-lines p.you { color: var(--soft); }
+#talk-lines p.trouble { color: var(--ink); }
+#talk-lines small, #ai-log small { display: block; color: var(--soft); font-size: 12px; }
+#talk.busy #talk-go { opacity: .6; }
+#director { margin: 4px 0 8px; }
+#director select { width: 100%; }
+#dials label { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: center; font-size: 12.5px; margin-top: 5px; }
+#dials input { width: 100%; min-width: 0; }
+#ai-log summary { font-size: 12px; cursor: pointer; padding: 6px 0 2px; }
+#ai-log ol { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; font-size: 12.5px; line-height: 1.35; }
+#ai-log li { margin-bottom: 7px; }
+#ai-log i { display: block; }
+#chart { min-height: 120px; }
+@media (max-height: 820px) { #head { padding: 10px 24px 8px; } #head h2 { font-size: 32px; } #people { padding: 6px 0; } #people .why { display: none; } .card { grid-template-rows: auto auto auto; } #keys { height: 38px; } #mode { margin-bottom: 8px; } #talk { margin-bottom: 8px; } }
+@media (max-width: 760px) { #talk { margin: 0 14px 8px; } }

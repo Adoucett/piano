@@ -34,7 +34,10 @@ class MidiInputListener:
     closes the current port and re-opens.
     """
 
-    def __init__(self, port_name: str | None = None) -> None:
+    def __init__(self, port_name: str | None = None, keep_raw: bool = False) -> None:
+        """``keep_raw`` adds the message's own bytes to every event as ``raw``, and passes
+        on the kinds that are otherwise left out (kind ``other``), for recording."""
+        self._keep_raw = keep_raw
         self._port_name = port_name
         self._port: Optional[mido.ports.BaseInput] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -133,6 +136,8 @@ class MidiInputListener:
         if loop is None or queue is None or not self._running:
             return
         ev = self._to_event(msg)
+        if self._keep_raw and not msg.is_realtime:
+            ev = (ev or {"kind": "other", "t_perf": time.perf_counter()}) | {"raw": msg.bytes()}
         if ev is None:
             return
         # Schedule the put on the asyncio loop. put_nowait is fine since we

@@ -1,6 +1,11 @@
 """A fingerprint of everything the band plays, so a refactor can prove it changed
 nothing you can hear.
 
+It was taken when all the musicians rolled one set of dice. Now each has its own, so
+the test hands them the old shared set (:func:`one_set_of_dice`): with that and no
+personalities, every note must still be the same. Whatever else changes in the music
+comes from a personality, a mute, or the dice.
+
 For a set of fixed-seed scenarios it records one line per bar: the bar's plan and
 every note, sorted. The saved fingerprint in ``same_notes.json`` was taken from the
 code before the "independent musicians" change. If a bar differs, the test names it.
@@ -18,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import time
 from pathlib import Path
 
@@ -146,7 +152,24 @@ def scenarios() -> dict:
 
 # ----- the test ------------------------------------------------------------
 
-def test_the_band_plays_the_same_notes_as_before():
+@pytest.fixture
+def one_set_of_dice(monkeypatch):
+    """The band as it was before its musicians were independent."""
+    hire = ReactiveBand._hire
+
+    def dice(band, slot):
+        return band._rng if slot in ("bass", "drums") else random.Random(band._rng.random())
+
+    def hired(band):
+        hire(band)
+        for m in band.musicians:
+            m.rng = band._rng
+
+    monkeypatch.setattr(ReactiveBand, "_dice", dice)
+    monkeypatch.setattr(ReactiveBand, "_hire", hired)
+
+
+def test_the_band_plays_the_same_notes_as_before(one_set_of_dice):
     got = scenarios()
     hashes = {name: [h for h, _ in bars] for name, bars in got.items()}
     if os.environ.get("SAME_NOTES_RECORD") == "1" or not RECORD.exists():

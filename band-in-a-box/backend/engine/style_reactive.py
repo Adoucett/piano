@@ -1,11 +1,12 @@
-"""The band that follows the player: one shared plan a bar, two musicians.
+"""The band that follows the player: one shared plan a bar, and musicians who
+each play it their own way (:mod:`backend.engine.musician`).
 
 It works at three speeds:
 
 - **A bar ahead.** Just before each barline :meth:`ReactiveBand.bar_events` reads
   the player (:class:`PlayerWindow`), decides what the bar is about
   (:class:`Intent`), and has :class:`Bassist` and :class:`Drummer` play it.
-  Both get the same plan, and it knows the form: sections, choruses, phrase ends.
+  All start from the same plan, and it knows the form: sections, choruses, phrase ends.
 - **Inside the bar.** :meth:`checkpoint` runs twice a beat: space gets an answer
   in the player's own rhythm, and an answer stops when the player comes back in.
   :meth:`shape` sees each note right before it is sent and matches its loudness
@@ -17,19 +18,23 @@ to the clock with ``MasterClock(styles={"reactive": band}, player=window)``.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import random
 from dataclasses import dataclass, replace
 from statistics import median
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 from ..analysis.changes import ParsedChord
 from .bassist import HIGH, LOW, Bassist
+from .chord_follower import ChordFollower, retuned
 from .drummer import CRASH, KICK, KIT, SWIRL, Drummer, Stroke
-from .groove import HATS, GrooveBassist, GrooveDrummer, player_for
+from .groove import HATS, Cue, GrooveBassist, GrooveDrummer, player_for
 from .harmony import harmony_of
-from .musician import Musician, Stage
+from .motifs import MotifMemory
+from . import conversation, ideas, interplay
+from .musician import NEUTRAL, Musician, Personality, Stage
 from .player_window import Attack, Feel, PlayerWindow
 from .style_base import StyleEvent, ms_per_beat
 
@@ -44,6 +49,7 @@ log = logging.getLogger(__name__)
 BASS_FEELS = ("auto", "two", "walk", "pedal", "none")
 DRUM_FEELS = ("auto", "brushes", "ride", "hats", "none")
 
+CLOSER = 0.75                    # the same, when they play to each other
 FOLLOW = 0.45                    # how much of a sudden change in his touch a note takes on
 LAYER_FOLLOW = {"swirl": 0.3, "ghost": 0.5}
 REACT_EVERY = 1.5                # beats between caught accents
@@ -67,6 +73,11 @@ class Tweaks:
     bass: str = "auto"
     drums: str = "auto"
     trade: int = 0               # bars each when trading with the drums; 0 = no trading
+    interplay: bool = False      # the musicians play to each other (experimental)
+    follow_chords: bool = False  # Jam Mode: play the chords he plays, not the chart (experimental)
+    free: bool = False           # ... with no chart at all: every chord is his (needs follow_chords)
+    motifs: bool = False         # bring back a rhythmic idea he keeps returning to (experimental)
+    idea: tuple = ()             # something the band starts by itself for some bars (see ideas.py)
     drive: bool = False          # shape the tune themselves instead of waiting for the player
 
 
@@ -124,6 +135,16 @@ class Intent:
     next_plays_bass: bool = True
     ending: bool = False
     solo: tuple[int, int] | None = None     # (bar, of how many) of a drum solo
+    # Set by a musician bending the plan for itself, never by the band:
+    risk: float = 0.0            # -1..1
+    register: int = 0            # semitones
+    alone: bool = False          # its partner, bass or drums, is switched off
+    locks: tuple[float, ...] = ()    # kicks a bassist wants to land on
+    heard: str = ""              # Jam Mode: the chord the band hears him play, for the page
+    held: int | None = None      # bass: the one note it holds under the changes
+    cell: tuple[float, ...] = () # drums: a comping idea over two bars, chosen for a reason
+    idea: str = ""               # what the band has started by itself, if anything
+    motif: tuple[float, ...] = ()    # a recalled rhythmic idea's eighth positions, if any
 
 
 @dataclass(frozen=True)
@@ -162,17 +183,38 @@ class ReactiveBand:
         genre: "Genre | None" = None,    # None: the jazz trio this was built for
         tweaks: Tweaks | None = None,
         chorus: int | None = None,       # bars in a chorus, if the chart holds several
+        personalities: Mapping[str, Personality] | None = None,     # by slot; anyone not named is neutral
+        present: Callable[[str], bool] = lambda slot: True,         # is this slot switched on in the mixer?
     ) -> None:
         self.player = player
         self.genre, self.tweaks, self.chorus = genre, tweaks or Tweaks(), chorus
         self.hints = list(hints or [])
         self.on_bar = on_bar
+        self.personalities = dict(personalities or {})
+        self.present = present
         self._default_swing = swing
         self._seed = seed
+        self._follower = ChordFollower()    # Jam Mode: the chords he plays; used only when following
+        self._ear = self._follower.ear
+        self._motifs = MotifMemory()     # a memory of his rhythmic ideas; used only when remembering
         self.reset()
 
+    def hear(self, ev: dict) -> None:
+        """A piano event, for Jam Mode. Does nothing unless following his chords, so
+        with the switch off this costs nothing and the band plays exactly as before."""
+        if self.tweaks.follow_chords:
+            self._ear.feed(ev)
+
     def reset(self) -> None:
+        self._follower.reset()
+        self.said: list = []                      # his latest phrase, for whoever wants to use it
+        self.rests = 99.0
+        self._sheet: dict[int, list[tuple[float, ParsedChord]]] = {}     # Jam Mode: bar -> what it was written on
+        self._motifs.reset()
         self._rng = random.Random(self._seed)
+        self._hired = 0
+        self.musicians: list[Musician] = []
+        self._lately: dict[str, list] = {}    # slot -> what it played last bar
         self._form = _lay_out(self.hints)
         self._hire()
         self._swing = self._default_swing
@@ -192,18 +234,36 @@ class ReactiveBand:
         self._answer_id = 0
         self._last_react = self._last_crash = self._last_kick = -99.0
 
+    def _dice(self, slot: str) -> random.Random:
+        """Every musician rolls its own, so changing one leaves the others' choices alone."""
+        return random.Random(None if self._seed is None else f"{self._seed}/{self._hired}/{slot}")
+
     def _hire(self) -> None:
-        g = self.genre
-        self._bassist = GrooveBassist(self._rng, g.bass) if g and g.bass else Bassist(self._rng)
-        self._drummer = GrooveDrummer(self._rng, g.drums) if g and g.drums else Drummer(self._rng)
-        # Dice of their own, so adding an instrument leaves bass and drums as they were.
-        self._parts = [(p.slot, player_for(p, random.Random(self._rng.random()))) for p in (g.parts if g else ())]
-        # Each player becomes a musician with its own personality and memory. Neutral
-        # for now: a pass-through that leaves the band sounding note-for-note the same.
-        self._bass = Musician("bass", self._bassist, "bass")
-        self._drum = Musician("drums", self._drummer, "drums")
-        self._part_musicians = [Musician(slot, player, "part") for slot, player in self._parts]
+        g, moods = self.genre, {m.slot: m.mood for m in self.musicians}
+        self._hired += 1
+        bass, drums = self._dice("bass"), self._dice("drums")
+        self._bassist = GrooveBassist(bass, g.bass) if g and g.bass else Bassist(bass)
+        self._drummer = GrooveDrummer(drums, g.drums) if g and g.drums else Drummer(drums)
+        self._parts = []
+        self._bass = Musician("bass", self._bassist, "bass", rng=bass)
+        self._drum = Musician("drums", self._drummer, "drums", rng=drums)
+        self._part_musicians = []
+        for p in g.parts if g else ():
+            dice = self._dice(p.slot)
+            player = player_for(p, dice)
+            self._parts.append((p.slot, player))
+            self._part_musicians.append(Musician(p.slot, player, "part", rng=dice))
         self.musicians = [self._bass, self._drum, *self._part_musicians]
+        for m in self.musicians:                 # a new style, but the same people
+            m.personality = self.personalities.get(m.slot, NEUTRAL)
+            m.mood = moods.get(m.slot, 0.0)
+
+    def set_personality(self, slot: str, who: Personality) -> None:
+        """Swap one musician's character from the next bar written."""
+        self.personalities[slot] = who
+        for m in self.musicians:
+            if m.slot == slot:
+                m.personality = who
 
     def set_genre(self, genre: "Genre | None") -> None:
         """Change style from the next bar written, without losing the thread."""
@@ -215,6 +275,50 @@ class ReactiveBand:
         self.hints, self.chorus = list(hints), chorus
         self._form = _lay_out(self.hints)
 
+    # ----- taking a bar back -------------------------------------------------------
+
+    # What writing a bar changes. What is changed by notes that really sounded
+    # (the last kick, an answer under way) is not here: that cannot be taken back.
+    _WRITTEN = ("_swing", "_last_bar", "_heat", "_busy", "_bass_feel", "_riding", "_driving", "_last_fill",
+                "_quiet_bars", "_played", "_expected", "_intents", "_starts", "_lately", "_sheet")
+
+    def save(self) -> Callable[[], None]:
+        """Remember everything writing a bar changes, dice and memories included.
+        Returns what puts it back."""
+        band = {k: copy.copy(getattr(self, k)) for k in self._WRITTEN}
+        dice, genre, answered = self._rng.getstate(), self.genre, self._last_answer
+        motif_undo = self._motifs.save()         # so a taken-back bar leaves no false memory
+        follower_undo = self._follower.save()
+        people = []
+        for m in self.musicians:
+            mind = {k: copy.copy(getattr(m, k)) for k in ("memory", "mood", "now", "_heat", "_feel", "moved", "saying", "idea", "told", "turns", "held", "shape")}
+            hands = {k: copy.copy(v) for k, v in vars(m.player).items() if k not in ("rng", "groove", "part")}
+            people.append((m, mind, hands, m.rng.getstate(), m._dice.getstate()))
+
+        def restore() -> None:
+            motif_undo()
+            follower_undo()
+            drummer_spoke = self._last_answer != answered
+            spoke_in = self._last_fill
+            for k, v in band.items():
+                if k != "_swing" or self.genre is genre:     # a new style brings its own swing
+                    setattr(self, k, v)
+            if drummer_spoke:                        # he answered since, and everybody heard it
+                self._last_fill = max(self._last_fill, min(spoke_in, self._last_bar))
+            self._rng.setstate(dice)
+            here = {m.slot: m for m in self.musicians}
+            for m, mind, hands, rng, own in people:
+                now = here.get(m.slot)
+                if now is not m:                     # a new style: new player, same person
+                    if now is not None:
+                        now.mood = mind["mood"]
+                    continue
+                vars(m).update(mind)
+                vars(m.player).update(hands)
+                m.rng.setstate(rng)
+                m._dice.setstate(own)
+        return restore
+
     # ----- a bar ahead ----------------------------------------------------------
 
     def bar_events(self, ctx: BarContext) -> list[StyleEvent]:
@@ -222,53 +326,153 @@ class ReactiveBand:
         if ctx.bar_idx <= self._last_bar:            # jumped back: forget what lies "ahead"
             self._last_fill = min(self._last_fill, ctx.bar_idx - 4)
             self._bassist._last_push = min(self._bassist._last_push, ctx.bar_idx - 4)
-            for d in (self._expected, self._intents, self._starts):
+            for d in (self._expected, self._intents, self._starts, self._sheet):
                 d.clear()
+            self._lately = {}
+            self._follower.forget()
             for m in self.musicians:                 # and what each musician lately played
-                m.memory.clear()
+                m.forget()
         self._last_bar = ctx.bar_idx
+        heard = ""
+        if self.tweaks.follow_chords:                # Jam Mode: play the chord he is playing now
+            chord, then, h = self._follower.next_free(self._time_of(now)) if self.tweaks.free else self._follower.next_bar(ctx.chords, self._time_of(now))
+            heard = h.symbol
+            if chord is not None:                    # he is somewhere else than the chart
+                ctx = replace(ctx, chords=[chord], splits=[ctx.beats_per_bar], next_chord=then, ahead=())
         feel = self.player.read(now, ctx.beats_per_bar)
         it = self._decide(ctx, feel, now)
+        if heard:
+            it = replace(it, heard=heard)
+        if self.tweaks.motifs:                       # bring back an idea he keeps returning to
+            onsets, pitches = self._his_figure(ctx)
+            self._motifs.observe(ctx.bar_idx, onsets, pitches)
+            m = self._motifs.recall(ctx.bar_idx)
+            if m is not None and not it.fill and not it.ending and not it.solo:
+                it = replace(it, hits=tuple(sorted(set(it.hits) | set(m.onsets))), motif=m.onsets)
+        idea = None if it.ending or it.solo or not self.tweaks.idea else ideas.current(self.tweaks.idea, ctx.bar_idx, ctx.beats_per_bar)
+        if idea:
+            it = ideas.bend(it, idea, ctx.beats_per_bar)
         self._remember(ctx, it, now)
         q = ms_per_beat(ctx.bpm)
         n = len(self._form)
         home = self._form[ctx.bar_idx % n].hint.home
         if it.ending and home is not None:
             ctx = replace(ctx, chords=[home], splits=[ctx.beats_per_bar])
-        # The bandstand everyone reads this bar. Bass and drums settle first (below),
-        # so the other players could react to them; neutral musicians ignore it.
-        stage = Stage(ctx, feel, it, self._form[ctx.bar_idx % n], self._form[(ctx.bar_idx + 1) % n],
-                      comp_density=self.tweaks.chords)
+        if self.tweaks.follow_chords:
+            starts = [sum(ctx.splits[:i]) for i in range(len(ctx.chords))]
+            self._sheet[ctx.bar_idx] = list(zip(starts, ctx.chords))
+        # The bandstand everyone reads this bar. Bass settles first, then drums, then the rest.
+        here = self._form[ctx.bar_idx % n]
+        stage = Stage(ctx, feel, it, here, self._form[(ctx.bar_idx + 1) % n], comp_density=self.tweaks.chords,
+                      free_bass=self.tweaks.bass == "auto" and here.hint.bass == "auto"
+                      and not (self.genre and (self.genre.bass or self.genre.bass_feel != "auto")),
+                      absent=self._absent(), before=self._lately)
+        if self.on_bar is not None or any(m.personality.sings or m.personality.echoes for m in self.musicians):
+            self.said, self.rests = self._said(now, ctx.start_beat, ctx.beats_per_bar), self.player.silence(now)
+            if any(m.personality.sings or m.personality.echoes for m in self.musicians) or it.solo and self.tweaks.interplay:
+                stage.said, stage.rests = self.said, self.rests
+        stage.idea = idea
+        if self.tweaks.interplay:
+            stage.interplay, stage.span = True, self._his_span(now)
+            g = self.genre
+            stage.roomy = g is None or g.family == "Jazz" and g.bass is None and g.drums is None and g.id != "gypsy"
+            stage.before = {k: v for k, v in self._lately.items() if k not in stage.absent}
         if it.ending:
             strokes = self._drum.ending(stage)
-            out = [self._event("drums", s.beat, 3.0, s.key, s.velocity, ctx, 0, 2, s.layer) for s in strokes]
+            out = [self._event(self._drum, s.beat, 3.0, s.key, s.velocity, ctx, 0, 2, s.layer) for s in strokes]
             self._drum.remember(stage, strokes, "ending")
             if it.bass != "none":
                 low = min(p for p in range(LOW, HIGH) if p % 12 == harmony_of(ctx.chords[0]).bass)
-                out.append(self._event("bass", 0, ctx.beats_per_bar - 0.2, low, 68 + 26 * it.heat, ctx, 2, 2, "bass"))
+                out.append(self._event(self._bass, 0, ctx.beats_per_bar - 0.2, low, 68 + 26 * it.heat, ctx, 2, 2, "bass"))
+            self._bass.now = it
             self._bass.remember(stage, [], "ending")
         else:
-            level = 50 + 44 * it.heat
-            out = []
-            line = self._safely(self._bass.play, stage)
-            for beat, length, pitch, extra in self._plain_bass(ctx, it) if line is None else line:
-                a, z = self._pos(beat, it.swing), self._pos(beat + length, it.swing)
-                out.append(self._event("bass", a, max(0.12, z - a - 0.02), pitch, level + extra, ctx, 2.0, 3.0,
-                                       "ghost" if extra <= -10 else "bass"))
-            self._bass.remember(stage, line or [])
-            strokes = self._safely(self._drum.play, stage) or []
-            out += self._strokes(strokes, ctx, it)
-            self._drum.remember(stage, strokes, "solo" if it.solo else (it.fill or ""))
+            turns = [self._bass_bar, self._drum_bar]
+            if "drums" in self._bass.personality.listens_to and "bass" not in self._drum.personality.listens_to:
+                turns.reverse()
+            elif stage.interplay and interplay.leads(stage):
+                turns.reverse()
+            out = [e for turn in turns for e in turn(stage)]
         if not it.solo:
+            voice = next((m for s in ("lead", "keys", "guitar") for m in self._part_musicians if m.slot == s and self.present(s)), None)
             for m in self._part_musicians:
                 cues = (self._safely(m.ending, stage) if it.ending else self._safely(m.play, stage)) or []
+                if idea and idea.bar >= 0 and idea.kind in ("riff", "vamp") and m.slot != "perc":      # one of them plays it too, the rest wait
+                    cues = [Cue(q, n, p, 58 + 30 * it.heat + x, 0.0) for q, n, p, x in ideas.line(idea, ctx, 24)] if m is voice else []
                 for c in cues:
                     a, z = self._pos(c.beat, it.swing), self._pos(c.beat + c.length, it.swing)
-                    out.append(self._event(m.slot, a, max(0.08, z - a), c.pitch, c.velocity, ctx, 1.0 + c.delay_ms, 3.0, "part"))
+                    out.append(self._event(m, a, max(0.08, z - a), c.pitch, c.velocity, ctx, 1.0 + c.delay_ms, 3.0, "part"))
                 m.remember(stage, cues)
-        if self.on_bar is not None:
-            self._safely(self.on_bar, it)
+        if idea:
+            out = ideas.silence(idea, out, q, ctx.beats_per_bar)
+        self._lately = stage.played
+        if self.on_bar is not None:                  # what was really played, not only what was agreed
+            b, d = self._bass.now or it, self._drum.now or it
+            self._safely(self.on_bar, replace(it, bass=b.bass, fill=d.fill, fill_length=d.fill_length))
         return sorted(out, key=lambda e: e.t_offset_ms)
+
+    def _bass_bar(self, stage: Stage) -> list[StyleEvent]:
+        ctx, it, m, out = stage.ctx, stage.plan, self._bass, []
+        line = self._safely(m.play, stage)
+        if stage.idea and line:
+            line = self._safely(self._bass_idea, stage, line) or line
+        level = 50 + 44 * m.now.heat
+        for beat, length, pitch, extra in self._plain_bass(ctx, it) if line is None else line:
+            a, z = self._pos(beat, it.swing), self._pos(beat + length, it.swing)
+            out.append(self._event(m, a, max(0.12, z - a - 0.02), pitch, level + extra, ctx, 2.0, 3.0,
+                                   "ghost" if extra <= -10 else "sing" if m.saying == "sing" and beat >= 0.9 else "bass"))
+        m.remember(stage, line or [])
+        return out
+
+    def _bass_idea(self, stage: Stage, line: list) -> list:
+        now, bass = stage.idea, self._bass
+        if now.kind == "bass_solo":
+            bass.saying = "sing"
+            base = 60                            # any octave: only the shape of it counts
+            told = tuple((q, base + p) for q, p in now.figure)
+            return conversation.sing(bass.player, stage.ctx, line, told, bass._dice, now.at)
+        figure = ideas.line(now, stage.ctx)
+        if not figure:
+            return line
+        bass.saying, bass.player._last = "sing", figure[-1][2]
+        return figure
+
+    def _drum_bar(self, stage: Stage) -> list[StyleEvent]:
+        it, m = stage.plan, self._drum
+        strokes = self._safely(m.play, stage) or []
+        m.remember(stage, strokes, "solo" if it.solo else m.now.fill)
+        return self._strokes(strokes, stage.ctx, it)
+
+    def _his_figure(self, ctx: BarContext) -> tuple[tuple[float, ...], tuple[int, ...]]:
+        """Where he struck in the last bar that is over (in eighths), and its line. The bar
+        before the one to be written is still being played: the end of it is not known yet."""
+        bpb = ctx.beats_per_bar
+        a0 = ctx.start_beat - 2 * bpb
+        attacks = self.player.attacks_between(a0, a0 + bpb)
+        onsets = tuple(round((a.beat - a0) * 2) / 2 for a in attacks if 0 <= a.beat - a0 < bpb)
+        pitches = tuple(p for a in attacks if (p := (a.high if a.high is not None else a.low)) is not None)
+        return onsets, pitches
+
+    def _said(self, now: float, start: float, bpb: int) -> tuple[tuple[float, int], ...]:
+        """His last phrase as (beat, key), counted from a barline, in eighths."""
+        got = self._his_phrase(now)
+        if not got:
+            return ()
+        bar = start + math.floor((got[0].beat + 0.1 - start) / bpb) * bpb
+        out: dict[float, int] = {}
+        for a in got:
+            key = a.high if a.high is not None else a.low
+            if key is not None:
+                out[round((a.beat - bar) * 2) / 2] = key
+        return tuple(out.items())
+
+    def _his_span(self, now: float) -> tuple[int, int] | None:
+        """Where his hands have been these two bars, without the odd note far out."""
+        keys = sorted(k for a in self.player.attacks_between(now - 8, now) for k in {a.low, a.high} if k is not None)
+        return (keys[len(keys) // 8], keys[-1 - len(keys) // 8]) if keys else None
+
+    def _absent(self) -> frozenset[str]:
+        return frozenset(m.slot for m in self.musicians if not self.present(m.slot))
 
     def _decide(self, ctx: BarContext, feel: Feel, now: float) -> Intent:
         n, tw, g = len(self._form), self.tweaks, self.genre
@@ -336,7 +540,7 @@ class ReactiveBand:
             drums = tw.drums
 
         solo = None
-        if tw.trade and not ctx.last and drums != "none":
+        if tw.trade and not ctx.last and drums != "none" and self.present("drums"):
             in_chorus = at % (self.chorus or n)
             if in_chorus // tw.trade % 2 == 1:
                 solo, bass = (in_chorus % tw.trade, tw.trade), "none"
@@ -376,7 +580,7 @@ class ReactiveBand:
 
     def _remember(self, ctx: BarContext, it: Intent, now: float) -> None:
         """Keep what the faster reactions need about this bar and the one playing."""
-        for d in (self._expected, self._intents, self._starts):
+        for d in (self._expected, self._intents, self._starts, self._sheet):
             for old in [k for k in d if k < ctx.bar_idx - 1]:
                 del d[old]
         self._expected[ctx.bar_idx] = self.player.loudness_now(now, tau=3.0)
@@ -411,12 +615,40 @@ class ReactiveBand:
         if ev.pitch == KICK and ev.velocity > 35:
             self._last_kick = beat
         bar = self._bar_at(beat)
+        if self.tweaks.follow_chords and bar in self._sheet and ev.channel_kind not in ("drums", "perc"):
+            ev = self._with_him(ev, beat, bar)
+        if self.tweaks.interplay and layer == "part" and ev.channel_kind != "perc" and interplay.rubs(ev.pitch, self.player.keys_held):
+            return None                              # it would grind against a key he is holding
+        if layer == "sing" and bar is not None and len(self.player.attacks_between(self._starts[bar][0] - 0.8, beat - 0.02)) >= 2:
+            ev = replace(ev, velocity=max(8, round(0.72 * ev.velocity)))     # he is back: finish the thought under him
         was = self._expected.get(bar) if bar is not None else None
         is_now = self.player.loudness_now(beat)
         if was is None or is_now is None:
             return ev
-        gain = _clip(self.tweaks.follow * FOLLOW * LAYER_FOLLOW.get(layer, 1.0) * (is_now - was), -14, 14)
+        gain = _clip(self.tweaks.follow * (CLOSER if self.tweaks.interplay else FOLLOW) * LAYER_FOLLOW.get(layer, 1.0) * (is_now - was), -20 if self.tweaks.interplay else -14, 20 if self.tweaks.interplay else 14)
         return replace(ev, velocity=int(_clip(round(ev.velocity + gain), 8, 116)))
+
+    def chords_of(self, bar: int) -> list[str]:
+        """Jam Mode: the chords a bar was written on. Empty when the band just reads the chart."""
+        return [c.raw for _, c in self._sheet.get(bar, [])]
+
+    def _time_of(self, beat: float) -> float | None:
+        """A beat as the piano's notes are stamped; None before the clock runs."""
+        if self.player.grid is None:
+            return None
+        t0, beat0, spb = self.player.grid
+        return t0 + (beat - beat0) * spb
+
+    def _with_him(self, ev: StyleEvent, beat: float, bar: int) -> StyleEvent:
+        """Jam Mode: he has changed chord since this bar was written, so change with him."""
+        start, _, bpm = self._starts[bar]
+        t, began, spb = self._time_of(beat), self._time_of(start), 60.0 / bpm
+        if t is None or began is None:
+            return ev
+        chord = [c for at, c in self._sheet[bar] if at <= max(0.0, beat - start) + 0.05][-1]
+        before = self._sheet[bar - 1][-1][1] if bar - 1 in self._sheet else None
+        heard = self._follower.now(chord, before, t, began, spb, self.tweaks.free)
+        return ev if heard is None else replace(ev, pitch=retuned(ev.pitch, harmony_of(chord), heard, ev.channel_kind == "bass"))
 
     def checkpoint(self, beat: float) -> list[StyleEvent]:
         """Called twice a beat. Returns notes to add, timed from ``beat``."""
@@ -532,21 +764,21 @@ class ReactiveBand:
             if s.layer in ("time", "comp", "swirl", "kick") and s.beat >= fill_from - 0.01 and s.key not in HATS:
                 continue                             # two hands: the fill takes over from the time
             if s.layer == "swirl":                   # starts early: a brush takes time to speak
-                out.append(self._event("drums", s.beat, 1.05, s.key, s.velocity, ctx, -22.0, 5.0, s.layer))
+                out.append(self._event(self._drum, s.beat, 1.05, s.key, s.velocity, ctx, -22.0, 5.0, s.layer))
             else:
                 late = {"comp": 4.0, "kick": 1.0}.get(s.layer, -2.0 if s.key == KIT["ride"] else 0.0)
-                out.append(self._event("drums", self._pos(s.beat, it.swing), 0.29, s.key, s.velocity, ctx, late, 3.0, s.layer))
+                out.append(self._event(self._drum, self._pos(s.beat, it.swing), 0.29, s.key, s.velocity, ctx, late, 3.0, s.layer))
         return out
 
-    def _event(self, kind: str, beat: float, length: float, pitch: int, vel: float,
+    def _event(self, who: Musician, beat: float, length: float, pitch: int, vel: float,
                ctx: BarContext, late: float, loose: float, layer: str) -> StyleEvent:
         q = ms_per_beat(ctx.bpm)
-        g = self._rng.gauss
+        g = who.rng.gauss
         loose *= self.tweaks.loose
-        late += self.tweaks.lay_back
+        late += self.tweaks.lay_back + who.personality.time_feel
         return BandEvent(
             t_offset_ms=int(round(beat * q + _clip(g(late, loose), late - 2.5 * loose, late + 2.5 * loose))),
-            channel_kind=kind,  # type: ignore[arg-type]
+            channel_kind=who.slot,  # type: ignore[arg-type]
             pitch=pitch,
             velocity=int(_clip(round(vel + g(0, 2.5)), 8, 116)),
             duration_ms=max(30, int(round(length * q))),

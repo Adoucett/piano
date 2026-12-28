@@ -105,12 +105,12 @@ def _bar_steps(text: str, bar: int, bpb: int, meter: int, steps: int) -> Iterato
         yield i, text[(start + i % per_bar) % len(text)]
 
 
-def _strength(c: str, heat: float, rng: random.Random) -> float | None:
+def _strength(c: str, heat: float, rng: random.Random, ghosts: float = 0.5) -> float | None:
     if c == "X":
         return 58 + 46 * heat
     if c == "x":
         return 40 + 44 * heat
-    if c == "o" or (c == "?" and rng.random() < 0.5):
+    if c == "o" or (c == "?" and rng.random() < ghosts):
         return 17 + 26 * heat
     return None
 
@@ -176,10 +176,16 @@ class GrooveDrummer(Drummer):
                 continue
             layer = "kick" if key == KICK else "comp" if name in ("snare", "rim", "clap") else "time"
             for i, c in _bar_steps(text, it.since_start, bpb, g.meter, g.steps):
-                vel = _strength(c, heat, rng)
+                vel = _strength(c, heat, rng, 0.5 + 0.35 * it.risk)
                 if vel is not None:
+                    if it.alone and key == KICK:     # no bass: the kick is the bottom of the band
+                        vel += 8
                     hits[i / g.steps, key] = Stroke(i / g.steps, key, vel, layer)
         if it.drums != "hats":
+            if it.risk > 0 and g.steps == 4 and SNARE in {k for _, k in hits} and rng.random() < 0.6 * it.risk:
+                q = rng.choice((0.75, 1.75, 2.25, 2.75, 3.25, 3.75))     # a ghost note nobody wrote down
+                if q < bpb and (q, SNARE) not in hits:
+                    hits[q, SNARE] = Stroke(q, SNARE, 19 + 26 * heat, "comp")
             for q in it.hits:                        # accents he keeps repeating
                 if (q, KICK) not in hits:
                     hits[q, KICK] = Stroke(q, KICK, 42 + 40 * heat, "kick")
@@ -228,6 +234,7 @@ class GrooveBassist(Bassist):
     def __init__(self, rng: random.Random, groove: BassGroove) -> None:
         super().__init__(rng)
         self.groove = groove
+        self._centre = groove.centre
         self._at = 0
 
     def play(self, ctx: "BarContext", it: "Intent") -> list[Note]:
@@ -235,7 +242,7 @@ class GrooveBassist(Bassist):
             return super().play(ctx, it)
         g, bpb = self.groove, ctx.beats_per_bar
         if it.since_start % 4 == 0 or not 0.12 < it.busy < 0.88:
-            self._at = _pick(len(g.patterns), 0.65 * it.busy + 0.5 * (it.heat - 0.25), self.rng)
+            self._at = _pick(len(g.patterns), 0.65 * it.busy + 0.5 * (it.heat - 0.25) + (0.2 if it.alone else 0.0), self.rng)
         text = g.patterns[min(self._at, len(g.patterns) - 1)]
         cells = [c for _, c in _bar_steps(text, it.since_start, bpb, g.meter, g.steps)]
         after = [c for _, c in _bar_steps(text, it.since_start + 1, bpb, g.meter, g.steps)]
@@ -251,14 +258,22 @@ class GrooveBassist(Bassist):
                 if i + 1 < len(cells) and cells[i + 1] == ".":
                     cells[i + 1] = "-"
 
+        for q in it.locks:                           # a bassist who listens to the drummer meets the kick
+            i = round(q * g.steps)
+            if i < len(cells) and cells[i] == "." and abs(i / g.steps - q) < 0.01:
+                cells[i] = "r"
+        if it.risk > 0 and cells[-1] in ".-" and "A" not in cells[-g.steps:] and self.rng.random() < 0.5 * it.risk:
+            cells[-1] = "a"                          # a step into the next chord that is not in the pattern
+
         out: list[Note] = []
-        root = self._near(harmony_of(ctx.chords[0]).bass, g.centre, self._last)
+        centre = self._centre = g.centre + it.register
+        root = self._near(harmony_of(ctx.chords[0]).bass, centre, self._last)
         for i, c in enumerate(cells):
             if c in ".-":
                 continue
             beat = i / g.steps
             here, following, _ = _chord_at(ctx, beat)
-            root = self._near(here.bass, g.centre, root)
+            root = self._near(here.bass, centre, root)
             end = i + 1
             while end < len(cells) and cells[end] == "-":
                 end += 1
@@ -294,9 +309,10 @@ class GrooveBassist(Bassist):
             third = next(((h.root + n) % 12 for n in (4, 3, 5) if (h.root + n) % 12 in h.tones), h.fifth)
             return fit(up(third))
         if c == "7":
-            top = next(((h.root + n) % 12 for n in (10, 11, 9) if (h.root + n) % 12 in h.tones), (h.root + 9) % 12)
+            passing = 10 if h.third == 3 and (h.root + 10) % 12 in h.scale else 9      # a triad has none of its own
+            top = next(((h.root + n) % 12 for n in (10, 11, 9) if (h.root + n) % 12 in h.tones), (h.root + passing) % 12)
             return fit(up(top) if up(top) < high else up(top) - 12)
-        target = self._near(following.bass, self.groove.centre, root)
+        target = self._near(following.bass, self._centre, root)
         if c == "A":
             return target
         if c == "a":                                  # from the side we are on, in the key if it can be
@@ -318,24 +334,44 @@ def _has(h: Harmony, *steps: int) -> int | None:
 
 
 def colours(h: Harmony, kind: str) -> list[int]:
-    """The notes a chording instrument plays for a chord, as pitch classes."""
-    third, seventh = _has(h, 4, 3, 5), _has(h, 10, 11, 9)
-    ninth = next(((h.root + n) % 12 for n in (2, 1) if (h.root + n) % 12 in h.scale), None)
-    half_dim = h.fifth == (h.root + 6) % 12 and _has(h, 3) is not None
+    """The notes a chording instrument plays for a chord, as pitch classes.
+
+    ``rootless`` has the colour: every tension in the symbol is in it, in place of the
+    fifth and then of the ninth. ``seventh`` and ``shell`` never had a ninth, but their
+    fifth makes way for a #11 or b13."""
+    up = lambda n: (h.root + n) % 12
+    third = up(h.third) if h.third is not None else _has(h, 4, 3, 5)
+    seventh = up(h.seventh) if h.seventh is not None else _has(h, 10, 11, 9)       # a triad may have one in the bass
     if kind == "power":
         got = [h.root, h.fifth]
     elif kind == "triad" or (seventh is None and kind in ("seventh", "shell")):
         got = [h.root, third, h.fifth]
-    elif kind == "seventh":
-        got = [h.root, third, h.fifth, seventh]
-    elif kind == "shell":
-        got = [third, seventh, h.fifth]
-    elif kind == "octave":
-        got = [h.root]
+    elif kind in ("seventh", "shell"):
+        bent = next((up(n) for n in h.tensions if n in (6, 8)), h.fifth) if h.fifth == up(7) else h.fifth
+        got = [h.root, third, bent, seventh] if kind == "seventh" else [third, seventh, bent]
+    elif kind == "octave" or third is None:
+        got = [h.root] if kind == "octave" else [h.root, h.fifth]
     else:                                             # rootless: 3 5 7 9, the pianist's left hand
-        got = [third, h.fifth, seventh if seventh is not None else (h.root + 9) % 12,
-               h.root if half_dim or ninth is None else ninth]
+        got = _rootless(h, third, seventh)
     return list(dict.fromkeys(p for p in got if p is not None))
+
+
+def _rootless(h: Harmony, third: int, seventh: int | None) -> list[int]:
+    up = lambda n: (h.root + n) % 12
+    minor, bent = h.third == 3, h.fifth != up(7)
+    top, ninth = seventh, next((up(n) for n in (1, 3, 2) if n in h.tensions), None)
+    if top is None:                                   # a triad: a sixth where that is harmless, or the root
+        diminished = minor and h.fifth == up(6)
+        top = h.root if h.tensions or h.third == 2 or h.fifth == up(8) or (minor and not diminished) else up(9)
+    if ninth is None:
+        no_ninth = (minor and (h.fifth == up(6) or h.seventh == 8 or (seventh is None and bent))) or (seventh is None and h.tensions)
+        ninth = h.root if no_ninth else next((up(n) for n in (2, 1) if up(n) in h.scale), h.root)
+    others = [up(n) for n in (6, 8, 9, 5) if n in h.tensions]
+    altered = [up(n) for n in (1, 3) if n in h.tensions][:1] + [up(n) for n in (6, 8) if n in h.tensions]
+    # What matters most first; four notes are enough.
+    wanted = [third, top, *([h.fifth] if bent else []), *altered, *others, ninth, h.fifth]
+    keep = list(dict.fromkeys(wanted))[:4]
+    return [p for p in (third, h.fifth, *others, top, ninth) if p in keep]
 
 
 def voice(h: Harmony, kind: str, low: int, high: int, before: Sequence[int], rng: random.Random) -> list[int]:
@@ -369,6 +405,11 @@ def voice(h: Harmony, kind: str, low: int, high: int, before: Sequence[int], rng
     return sorted({min((p for p in range(low, low + 12) if p % 12 == pc)) for pc in pcs})
 
 
+def _sounds_like(a: Harmony, b: Harmony, kind: str) -> bool:
+    """No need to move the hand: C7 to C9, but not C7 to C13."""
+    return a == b and colours(a, kind) == colours(b, kind)
+
+
 class Comper:
     """Chords and riffs from written rhythms, voice-led, making room for the player."""
 
@@ -399,13 +440,13 @@ class Comper:
             beat = i / p.steps
             here, following, change = _chord_at(ctx, beat)
             h = following if c == "A" else here
-            if h != shown:
-                chord = self._before = voice(h, p.voicing, p.low, p.high, self._before, rng)
+            if shown is None or not _sounds_like(h, shown, p.voicing):
+                chord = self._before = voice(h, p.voicing, p.low + it.register, p.high + it.register, self._before, rng)
                 shown = h
             end = i + 1
             while end < len(cells) and cells[end] == "-":
                 # a held chord changes with the harmony
-                if c != "A" and end / p.steps >= change - 0.01 and following != here:
+                if c != "A" and end / p.steps >= change - 0.01 and not _sounds_like(following, here, p.voicing):
                     cells[end] = c
                     break
                 end += 1
