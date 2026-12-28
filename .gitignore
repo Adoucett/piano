@@ -7,3 +7,20 @@ dist
 .env
 .env.*
 !.env.example
+
+# Python (Band in a Box)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Downloaded on first run / generated at runtime, not committed
+band-in-a-box/data/soundfonts/
+band-in-a-box/data/bandbox/*
+!band-in-a-box/data/bandbox/.gitkeep
+
+# Logic project working files (the template itself is committed)
+Undo Data.nosync/
+**/Project File Backups/
+**/*.logicx/Alternatives/*/Autosave/

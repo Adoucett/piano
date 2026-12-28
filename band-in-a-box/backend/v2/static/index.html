@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NordLM v2</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="dot"></div>
+        <div>
+          <div class="eyebrow">NordLM</div>
+          <h1>Real-time piano practice + DAW</h1>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="standards" role="tab">Standards</button>
+        <button class="tab" data-tab="practice" role="tab">Practice</button>
+        <button class="tab" data-tab="lesson" role="tab">Lessons</button>
+        <button class="tab" data-tab="recorder" role="tab">Recorder</button>
+        <button class="tab" data-tab="library" role="tab">Library</button>
+      </nav>
+      <div class="transport">
+        <button id="playBtn" class="primary">Play</button>
+        <button id="stopBtn">Stop</button>
+        <button id="recordBtn" class="record">Record</button>
+        <button id="panicBtn" class="panic" title="Silence everything (Esc)">Panic</button>
+        <label class="bpm">Tempo
+          <input id="bpmInput" type="number" min="40" max="260" value="100" />
+        </label>
+      </div>
+    </header>
+
+    <div class="now">
+      <div>
+        <div class="eyebrow">Chord</div>
+        <div id="currentChord" class="big">—</div>
+      </div>
+      <div>
+        <div class="eyebrow">Scale</div>
+        <div id="currentScale" class="med">—</div>
+      </div>
+      <div>
+        <div class="eyebrow">Bar</div>
+        <div id="currentBar" class="med">—</div>
+      </div>
+      <div>
+        <div class="eyebrow">Detected</div>
+        <div id="detectedChord" class="med">—</div>
+      </div>
+      <div class="status-cell">
+        <span id="statusBadge" class="badge">starting…</span>
+        <span id="midiBadge" class="badge subtle">midi: —</span>
+        <span id="audioBadge" class="badge subtle">audio: —</span>
+      </div>
+    </div>
+
+    <main class="layout">
+      <!-- ---------------- Standards ---------------- -->
+      <section class="view view-standards active" data-view="standards">
+        <div class="panel rail">
+          <div class="panelHeader col">
+            <div class="rowHead">
+              <h2>Standards</h2>
+              <span id="standardsCount" class="muted small"></span>
+            </div>
+            <input id="searchInput" placeholder="Search title or composer" />
+          </div>
+          <div id="standardsList" class="list"></div>
+        </div>
+        <div class="panel chart">
+          <div class="panelHeader">
+            <h2 id="standardTitle">Pick a standard</h2>
+            <div class="grow"></div>
+            <label class="inline">Feel
+              <select id="feelSelect">
+                <option value="swing">Swing</option>
+                <option value="ballad">Ballad</option>
+                <option value="bossa">Bossa</option>
+                <option value="latin">Latin</option>
+                <option value="funk">Funk</option>
+              </select>
+            </label>
+            <label class="inline">Voicing
+              <select id="voicingSelect">
+                <option value="rootless_a">Rootless A</option>
+                <option value="rootless_b">Rootless B</option>
+                <option value="shell_2">Shell 3+7</option>
+                <option value="drop_2">Drop 2</option>
+                <option value="quartal">Quartal</option>
+                <option value="powell">Powell</option>
+              </select>
+            </label>
+            <label class="inline">Drums <input type="checkbox" id="muteDrums" checked /></label>
+            <label class="inline">Bass <input type="checkbox" id="muteBass" checked /></label>
+            <label class="inline">Piano <input type="checkbox" id="mutePiano" /></label>
+          </div>
+          <div id="chartGrid" class="chartGrid"></div>
+        </div>
+        <div class="panel rightRail">
+          <div class="panelHeader"><h2>Voicings for current chord</h2></div>
+          <div id="voicingPanel" class="voicings"></div>
+          <div class="panelHeader"><h2>Coaching</h2></div>
+          <div id="coachPanel" class="coach"></div>
+        </div>
+      </section>
+
+      <!-- ---------------- Practice ---------------- -->
+      <section class="view view-practice" data-view="practice">
+        <div class="panel grow">
+          <div class="panelHeader">
+            <h2>Free practice — auto-detect chord and scale</h2>
+          </div>
+          <div class="practiceBig">
+            <div>
+              <div class="eyebrow">Detected chord</div>
+              <div id="freeChord" class="huge">—</div>
+            </div>
+            <div>
+              <div class="eyebrow">Suggested scale</div>
+              <div id="freeScale" class="hugeAccent">—</div>
+            </div>
+          </div>
+          <p class="hint">
+            Play any chord with both hands. The keyboard below highlights the recommended scale,
+            with the root marked in teal. Voicings appear in the right rail.
+          </p>
+        </div>
+        <div class="panel">
+          <div class="panelHeader"><h2>Voicing suggestions</h2></div>
+          <div id="freeVoicings" class="voicings"></div>
+        </div>
+      </section>
+
+      <!-- ---------------- Lessons ---------------- -->
+      <section class="view view-lesson" data-view="lesson">
+        <div class="panel grow">
+          <div class="panelHeader">
+            <h2 id="lessonTitle">No lesson loaded</h2>
+            <div class="grow"></div>
+            <button id="lessonResetBtn">Reset</button>
+            <button id="lessonBackBtn">←</button>
+            <button id="lessonSkipBtn">→</button>
+            <button id="lessonStopBtn">Stop</button>
+          </div>
+          <div class="lessonStats">
+            <div><span class="eyebrow">Step</span><span id="lessonStep">0 / 0</span></div>
+            <div><span class="eyebrow">Hits</span><span id="lessonHits" class="ok">0</span></div>
+            <div><span class="eyebrow">Misses</span><span id="lessonMisses" class="bad">0</span></div>
+            <div><span class="eyebrow">Streak</span><span id="lessonStreak">0</span></div>
+            <div><span class="eyebrow">Expected</span><span id="lessonExpected">—</span></div>
+          </div>
+          <p class="hint">
+            Play the highlighted target keys. Wrong notes reset the streak; correct sets advance you.
+            Audio chimes confirm correct steps when feedback is on.
+          </p>
+          <div class="feedbackToggle">
+            <label class="inline"><input type="checkbox" id="lessonChime" checked /> Chime on correct</label>
+            <label class="inline"><input type="checkbox" id="lessonBuzz" checked /> Buzz on wrong</label>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panelHeader">
+            <h2>Repertoire</h2>
+            <input id="repSearch" placeholder="Filter Bach / Mozart / Beethoven" />
+          </div>
+          <div id="repList" class="list"></div>
+        </div>
+      </section>
+
+      <!-- ---------------- Recorder ---------------- -->
+      <section class="view view-recorder" data-view="recorder">
+        <div class="panel grow">
+          <div class="panelHeader">
+            <h2>Recorder + Piano Roll</h2>
+            <div class="grow"></div>
+            <button id="recPlayBtn">Play take</button>
+            <button id="recClearBtn">Clear</button>
+            <button id="recCopyBtn">Copy ChatMIDI</button>
+            <button id="recSaveBtn">Save…</button>
+          </div>
+          <div class="rollWrap">
+            <canvas id="pianoRoll" width="1200" height="320"></canvas>
+          </div>
+          <div class="recMeta">
+            <span id="recCount">0 events</span>
+            <span id="recStatus" class="muted">idle</span>
+          </div>
+        </div>
+        <div class="panel chatmidi">
+          <div class="panelHeader">
+            <h2>ChatMIDI text</h2>
+            <span class="muted small">paste this into ChatGPT to get feedback or a continuation</span>
+          </div>
+          <textarea id="chatmidiText" readonly placeholder="Record some notes, then this updates."></textarea>
+        </div>
+      </section>
+
+      <!-- ---------------- Library ---------------- -->
+      <section class="view view-library" data-view="library">
+        <div class="panel grow">
+          <div class="panelHeader">
+            <h2>Saved recordings</h2>
+            <button id="libRefresh">Refresh</button>
+          </div>
+          <div id="libList" class="list"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="keyboardWrap">
+      <div id="keyboard" class="keyboard"></div>
+    </footer>
+
+    <script src="/static/keyboard.js"></script>
+    <script src="/static/app.js"></script>
+  </body>
+</html>

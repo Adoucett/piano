@@ -1,0 +1,143 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ---------------------------------------------------------------- */
+/* Design tokens - dark theme is the default. The .dark class on    */
+/* <html> makes the .dark { ... } block authoritative, but we still */
+/* keep :root sensible so SSR-style snapshots aren't flash-white.   */
+/* ---------------------------------------------------------------- */
+@layer base {
+  :root {
+    --background: 240 6% 6%;            /* zinc-950-ish */
+    --foreground: 240 5% 96%;           /* zinc-100 */
+    --card: 240 5% 9%;                  /* zinc-900 */
+    --card-foreground: 240 5% 96%;
+    --popover: 240 6% 10%;
+    --popover-foreground: 240 5% 96%;
+    --primary: 174 72% 56%;             /* teal-400 - our accent */
+    --primary-foreground: 240 6% 6%;
+    --secondary: 240 4% 14%;            /* zinc-800 */
+    --secondary-foreground: 240 5% 96%;
+    --muted: 240 4% 14%;
+    --muted-foreground: 240 4% 64%;     /* zinc-400 */
+    --accent: 240 4% 14%;
+    --accent-foreground: 240 5% 96%;
+    --destructive: 351 95% 71%;         /* rose-400 */
+    --destructive-foreground: 240 6% 6%;
+    --border: 240 4% 18%;
+    --input: 240 4% 18%;
+    --ring: 174 72% 56%;
+    --radius: 0.5rem;
+
+    --scale: 174 72% 56%;
+    --target: 43 96% 56%;
+    --wrong: 351 95% 71%;
+    --playstate: 160 84% 39%;
+  }
+
+  .dark {
+    --background: 240 6% 6%;
+    --foreground: 240 5% 96%;
+    --card: 240 5% 9%;
+    --card-foreground: 240 5% 96%;
+    --popover: 240 6% 10%;
+    --popover-foreground: 240 5% 96%;
+    --primary: 174 72% 56%;
+    --primary-foreground: 240 6% 6%;
+    --secondary: 240 4% 14%;
+    --secondary-foreground: 240 5% 96%;
+    --muted: 240 4% 14%;
+    --muted-foreground: 240 4% 64%;
+    --accent: 240 4% 14%;
+    --accent-foreground: 240 5% 96%;
+    --destructive: 351 95% 71%;
+    --destructive-foreground: 240 6% 6%;
+    --border: 240 4% 18%;
+    --input: 240 4% 18%;
+    --ring: 174 72% 56%;
+  }
+
+  * { @apply border-border; }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-feature-settings: "cv11", "ss01", "ss03";
+  }
+  /* 44px minimum tap targets for icon buttons */
+  button, [role="button"] { touch-action: manipulation; }
+}
+
+/* Custom thin scrollbars for the dark theme. */
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border)) transparent;
+  }
+  .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 4px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.4);
+  }
+}
+
+/* ---------------------------------------------------------------- */
+/* verovio score viewer: highlight classes toggled on <g> elements  */
+/* by hooks/useScoreFollow.ts.                                       */
+/*                                                                   */
+/*   .current-note  - amber, the bar/note the playback clock is on  */
+/*   .target-note   - green, the lesson's expected next pitch(es)   */
+/*   .played-correct/wrong - one-shot fade after a keypress         */
+/* ---------------------------------------------------------------- */
+.score-view-svg {
+  background: #ffffff;
+  color: #111827;
+}
+
+.score-view-svg svg {
+  background: #ffffff;
+  color: #111827;
+}
+
+.score-view-svg svg :where(path, polygon, polyline, rect, line, circle, ellipse) {
+  stroke: currentColor;
+}
+
+.score-view-svg svg :where(text, tspan) {
+  fill: #111827;
+}
+
+.score-view-svg svg .current-note,
+.score-view-svg svg .current-note * {
+  fill: #fbbf24 !important;
+  stroke: #fbbf24 !important;
+}
+
+@keyframes target-note-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+.score-view-svg svg .target-note,
+.score-view-svg svg .target-note * {
+  fill: #10b981 !important;
+  stroke: #10b981 !important;
+  animation: target-note-pulse 1.4s ease-in-out infinite;
+}
+
+.score-view-svg svg .played-correct,
+.score-view-svg svg .played-correct * {
+  fill: #2dd4bf !important;
+  stroke: #2dd4bf !important;
+  opacity: 0.7;
+  transition: opacity 600ms ease-out;
+}
+.score-view-svg svg .played-wrong,
+.score-view-svg svg .played-wrong * {
+  fill: #fb7185 !important;
+  stroke: #fb7185 !important;
+  opacity: 0.6;
+  transition: opacity 600ms ease-out;
+}
+

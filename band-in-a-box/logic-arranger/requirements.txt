@@ -1,0 +1,6 @@
+numpy
+mido
+soundfile
+partitura
+music21
+pytest

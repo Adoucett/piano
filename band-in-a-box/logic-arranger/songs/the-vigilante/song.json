@@ -1,0 +1,77 @@
+{
+ "project": "../The Vigilante - Trio/Vigilante Trio - New Arrangement.logicx",
+ "save_as": "../The Vigilante - Trio/Vigilante Trio - Toolkit version.logicx",
+ "lead": "Concert Grand",
+ "parts": {
+  "left_hand": "Piano",
+  "bass": "Upright Bass",
+  "drums": "Brush Drums"
+ },
+ "first_bar": 2,
+ "keep_free_from_bar": 114,
+ "seed": 11,
+ "sections": [
+  {
+   "name": "Intro",
+   "chords": "A7 | A7 | A7 | A7",
+   "repeat": 2,
+   "bass": "pedal",
+   "drums": "hats",
+   "left_hand": false,
+   "lift": -0.15
+  },
+  {
+   "name": "Head 1",
+   "chords": "A7 | A7 | D9 A7/C# | Bm11 | A7/E F#m11 | A7/C# B9/D# | A7/E D9/F# | A7/C# D9 | B9/D# A7/E | E13sus | A7 | A7 | A7 A7/C# | D9 | A7/E D9/F# | E13sus"
+  },
+  {
+   "name": "Hook",
+   "chords": "A7 | A7 | A7 | A7",
+   "bass": "pedal",
+   "left_hand": false
+  },
+  {
+   "name": "Head 2",
+   "chords": "A7 | A7 | D9 A7/C# | B9/D# Bm11/D | A7/E F#m11 | A7/C# B9/D# | A7/E D9/F# | A7/C# D9 | B9/D# A7/E | E13sus | A7 | A7 | A7 A7/C# | D9 | A7/E D9/F# | E7 E13sus",
+   "bass": "walk"
+  },
+  {
+   "name": "Solo 1",
+   "chords": "A7 A7b9 | A7 | D9 A7b9/C# | Bm11 | A7/E F#m11 | A7/C# B9/D# | A7/E Dm6/F | Dm6 D9 | B9/D# A7/E | E13sus D9 | A7 | A7 | A7b9 A7/C# | D9 Dm6 | A7/E D9/F# | E13sus Bb13",
+   "bass": "walk",
+   "drums": "ride",
+   "density": 2.0
+  },
+  {
+   "name": "Solo 2",
+   "chords": "A7 | A7 | D9 A7/C# | Bm7b5 A7/C# | Bb13 A7 | A7/C# B9/D# | Dm6 D9/F# | A7/C# Dm6/F | B9/D# A7/E | E13sus D9 | A7 | A7 | A7 A7/C# | D9 | A7/E D9/F# | E13sus",
+   "bass": "walk",
+   "drums": "ride",
+   "density": 2.6
+  },
+  {
+   "name": "Breakdown",
+   "chords": "Dm6/A A7 | A7 | Bb13 | A7 | A7 | Dm6 | A7 | A7",
+   "drums": "hats",
+   "lift": -0.1
+  },
+  {
+   "name": "Head out",
+   "chords": "A7 | A7 | Dmaj9 A7/C# | Bm11 | A7/E F#m11 | A7/C# B9/D# | A7/E D9/F# | A7/C# D9 | B9/D# A7/E | E13sus D9 | A7 | A7 | A7 D9 | D9 Dm6 | D9 D9/F# | E13sus"
+  },
+  {
+   "name": "Outro",
+   "chords": "A7 | G9/A A7 | A7 | A7 | A7 | A7 | A7 | A7 | A7 | A7 | A7 | A7",
+   "bass": "pedal",
+   "lift": 0.1
+  },
+  {
+   "name": "Ending",
+   "chords": "A7 | A7",
+   "bass": "none",
+   "drums": "none",
+   "left_hand": false
+  }
+ ],
+ "edits": "edits.txt"
+}

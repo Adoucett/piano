@@ -1,0 +1,137 @@
+# Hand-reviewed fixes to Aaron's raw take. Positions are bar.beat of the RAW note.
+# drop = key caught by accident; vel = note was meant but barely sounded; pitch = wrong key; add = missing from a chord he plays complete elsewhere; fall = even out his falling lick
+# --- intro riff
+vel 6.1.61 E3 54
+vel 6.2.71 E3 46
+vel 6.3.71 C#4 48
+vel 6.4.15 A3 50 @6.3.98
+add 6.4.63 E3 54 0.35
+add 6.4.63 A3 52 0.35
+vel 7.2.68 E3 44
+vel 7.3.03 G3 48
+vel 7.3.65 C#4 48
+vel 7.4.10 A3 50 @7.3.97
+vel 8.1.98 D4 60
+vel 8.2.64 C#4 48
+vel 8.3.08 A3 46 @8.2.97
+vel 8.4.01 A3 52
+add 8.4.60 A3 58 0.4
+# --- head 1
+drop 11.3.50 G5
+drop 12.1.66 F#5
+drop 12.2.06 F#5
+drop 16.2.01 B5
+drop 18.3.68 C5
+drop 18.4.64 B4
+drop 18.4.88 A4
+drop 19.3.14 A5
+vel 20.1.52 G5 66 @20.1.41
+drop 20.2.03 G6
+drop 22.2.05 F#6
+# --- hook
+vel 26.2.08 A4 54 @26.1.99
+vel 26.3.07 A4 50 @26.3.00
+vel 27.2.70 E4 46
+add 27.1.66 A4 56 0.3
+vel 28.1.71 A4 52 @28.1.64
+vel 28.2.14 A4 50 @28.2.04
+vel 28.2.72 C#5 48
+# --- head 2
+drop 38.4.32 B4
+drop 40.3.06 E5
+pitch 41.3.97 F#6 E6
+drop 42.2.70 G6
+drop 42.3.70 B5
+drop 42.3.70 C#6
+drop 43.2.66 G6
+len 43.2.69 A6 0.3
+drop 43.4.61 B6
+vel 44.2.97 E6 50
+drop 44.3.78 G5
+drop 44.4.10 A5
+# --- solo 1
+drop 46.3.88 F5
+drop 46.4.76 D6
+drop 49.1.64 B6
+drop 50.3.03 A5
+drop 51.4.65 G5
+drop 58.2.07 D6
+vel 60.2.46 E5 62
+vel 61.3.64 D5 58
+vel 61.3.75 F5 54
+vel 61.4.81 B6 62
+# --- solo 2
+drop 62.4.64 D5
+drop 63.1.21 F#5
+drop 63.1.70 G5
+vel 66.1.83 F4 58
+vel 66.1.88 D4 56
+drop 66.4.12 E4
+vel 69.3.67 F5 42
+fall 70.1.19 E6 D6 C#6 B5
+vel 70.1.79 A5 60
+drop 70.2.12 F#6
+drop 70.4.47 F#6
+drop 71.1.12 B5
+drop 71.4.87 G5
+drop 72.3.96 Bb5
+vel 72.3.93 Eb5 64
+vel 73.1.25 B5 48
+vel 74.1.52 D6 46
+vel 74.1.74 B5 50
+drop 73.4.62 A5
+drop 77.1.85 B5
+# --- breakdown
+vel 79.1.18 D5 50
+vel 79.1.23 C#5 46
+drop 79.1.75 F5
+drop 80.2.62 E4
+vel 80.3.62 Eb5 52
+vel 80.3.57 Bb4 52
+vel 81.1.72 E5 58
+vel 83.4.64 E4 50
+vel 83.4.56 A3 52
+# --- head out
+vel 90.4.61 B4 70
+drop 91.3.56 G4
+vel 91.3.57 A4 52
+drop 92.1.60 A5
+pitch 92.2.63 B4 A4
+drop 95.1.45 G5
+drop 95.1.38 D5
+drop 96.3.20 D4
+vel 96.4.04 A3 58 @96.3.93
+drop 97.1.92 F#6
+fall 97.3.06 E6 D6 C#6 B5
+drop 97.3.84 F#5
+drop 98.3.98 C#5
+vel 98.3.99 B4 72
+len 98.3.99 B4 0.45
+drop 100.3.19 C5
+drop 101.1.15 Eb5
+vel 101.2.05 Bb5 52
+# --- outro
+drop 102.2.03 A5
+drop 102.2.03 A6
+drop 102.3.33 F5
+drop 102.3.34 B4
+drop 102.3.91 Ab4
+drop 103.3.16 C#6
+drop 103.3.21 B5
+drop 103.3.38 D5
+add 106.2.60 E4 60 0.3
+pitch 106.3.00 F#4 G4
+fall 108.3.30 E6 D6 C#6 B5
+vel 108.3.61 G5 52
+drop 108.4.61 E5
+drop 108.4.61 F#5
+drop 109.1.37 E4
+vel 110.1.97 G4 62
+drop 110.4.77 G4
+drop 111.1.56 D4
+drop 112.2.66 A3
+vel 112.3.63 C#4 54
+add 112.4.56 E3 66 0.6
+vel 113.2.65 E3 52
+vel 114.1.65 A3 52
+vel 114.2.92 A3 56

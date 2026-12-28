@@ -1,8 +1,14 @@
 name: Deploy to GitHub Pages
 
+# The Etude web app lives in etude/. Band in a Box (band-in-a-box/) is a local
+# macOS tool and is not built or deployed here.
+
 on:
   push:
     branches: [main]
+    paths:
+      - "etude/**"
+      - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
 permissions:
@@ -14,6 +20,10 @@ permissions:
 concurrency:
   group: pages
   cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: etude
 
 jobs:
   build:
@@ -27,6 +37,7 @@ jobs:
         with:
           node-version: 20
           cache: npm
+          cache-dependency-path: etude/package-lock.json
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
@@ -46,7 +57,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: etude/dist
 
   deploy:
     needs: build

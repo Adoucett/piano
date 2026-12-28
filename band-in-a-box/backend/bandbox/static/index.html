@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Band Box</title>
+<link rel="stylesheet" href="app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23E8A33D'/><circle cx='8' cy='8' r='5' fill='%2314161a'/><circle cx='8' cy='8' r='1.6' fill='%23E8A33D'/></svg>">
+</head>
+<body data-view="chart">
+<div id="desk">
+
+  <aside id="library" aria-label="Library">
+    <header>
+      <h1>Band Box</h1>
+      <button id="add" class="ink">Add a song</button>
+    </header>
+    <nav class="tabs" role="tablist" id="tabs">
+      <button role="tab" data-tab="songs">Songbook</button>
+      <button role="tab" data-tab="progressions">Changes</button>
+      <button role="tab" data-tab="styles">Styles</button>
+      <button role="tab" data-tab="mine">Mine</button>
+    </nav>
+    <div id="finder">
+      <div id="ask">
+        <input id="search" type="search" placeholder="Title or composer" aria-label="Search" autocomplete="off" spellcheck="false">
+        <button id="by-star" aria-pressed="false" aria-label="Only starred songs" title="Only starred songs">★</button>
+      </div>
+      <div id="filters">
+        <select id="by-style" aria-label="Filter by style"></select>
+        <select id="by-key" aria-label="Filter by key"></select>
+      </div>
+    </div>
+    <div id="list" role="tabpanel"></div>
+  </aside>
+
+  <main id="stand">
+    <header id="head">
+      <div id="titles">
+        <h2 id="title"></h2>
+        <p id="byline"></p>
+      </div>
+      <div id="setup">
+        <button id="style-now" title="Change the style"></button>
+        <div class="stepper" title="Key ( [ and ] )">
+          <button data-key="-1" aria-label="Down a half step">−</button>
+          <select id="key" aria-label="Key"></select>
+          <button data-key="1" aria-label="Up a half step">+</button>
+        </div>
+        <button id="star" class="quiet" aria-label="Star this song">☆</button>
+        <button id="edit" class="quiet">Edit</button>
+      </div>
+    </header>
+    <section id="recording" hidden></section>
+    <div id="loopbar" hidden></div>
+    <div id="chart" aria-label="Chart"></div>
+    <div id="keys" aria-hidden="true"></div>
+  </main>
+
+  <aside id="booth" aria-label="Mix and feel">
+    <section>
+      <header><h3>The band</h3><button id="reset-mix" class="quiet">Reset</button></header>
+      <div id="strips"></div>
+      <label class="fader" id="master"><span>All</span><input type="range" min="0" max="1" step="0.01" id="level" aria-label="Level of the whole band"></label>
+    </section>
+    <section>
+      <header><h3>Feel</h3><button id="reset-feel" class="quiet">Reset</button></header>
+      <div id="knobs"></div>
+      <div id="choices"></div>
+    </section>
+    <section>
+      <header><h3>Listening</h3><span id="listening"></span></header>
+      <canvas id="energy" height="90" aria-label="Your energy and the band's, bar by bar"></canvas>
+      <p id="mind">Bars: the band’s energy. Line: yours.</p>
+    </section>
+    <section>
+      <header><h3>Piano</h3></header>
+      <select id="input" aria-label="Which keyboard the band follows"></select>
+      <label class="check"><input type="checkbox" id="remote"> Lowest key starts and stops the band</label>
+      <p id="outs"></p>
+    </section>
+  </aside>
+</div>
+
+<footer id="transport">
+  <button id="play" aria-label="Play"><span></span></button>
+  <div id="beats" aria-hidden="true"></div>
+  <div id="now"><b id="now-chord"></b><i id="next-chord"></i></div>
+  <div class="stepper" id="tempo-box" title="Tempo (arrow keys; T taps)">
+    <button data-bpm="-2" aria-label="Slower">−</button>
+    <input id="bpm" inputmode="numeric" aria-label="Tempo" autocomplete="off">
+    <button data-bpm="2" aria-label="Faster">+</button>
+    <button id="tap">Tap</button>
+  </div>
+  <div id="practice">
+    <label>Count-in <select id="count-in"><option value="0">none</option><option value="1">1 bar</option><option value="2">2 bars</option></select></label>
+    <label>Choruses <select id="choruses"></select></label>
+    <label>Every chorus <select id="cycle"><option value="off">same key</option><option value="fourths">up a fourth</option><option value="half-steps">up a half step</option><option value="whole-steps">up a whole step</option><option value="minor-thirds">up a minor third</option></select></label>
+    <label>and <select id="climb"><option value="0">same tempo</option><option value="2">2 faster</option><option value="4">4 faster</option><option value="8">8 faster</option><option value="-4">4 slower</option></select></label>
+  </div>
+  <button id="dock" class="quiet" hidden title="A small window that stays on top of Logic">Sidecar</button>
+</footer>
+
+<nav id="views" aria-label="View">
+  <button data-view="chart">Chart</button><button data-view="library">Library</button><button data-view="booth">Mix &amp; feel</button>
+</nav>
+
+<dialog id="adder">
+  <form method="dialog">
+    <header><h2>Add a song</h2><button class="quiet" value="close" aria-label="Close">Close</button></header>
+    <p>Paste a YouTube link, an iReal Pro link, or just type the chords. You can also drop an audio file here.</p>
+    <textarea id="paste" rows="5" spellcheck="false" placeholder="https://www.youtube.com/watch?v=…&#10;&#10;or&#10;Dm7 | G7 | Cmaj7 | %"></textarea>
+    <p class="row"><button id="add-go" class="ink" type="button">Add it</button><label class="quiet file">Choose an audio file<input type="file" id="add-file" accept="audio/*,video/*"></label></p>
+    <div id="add-result" aria-live="polite"></div>
+  </form>
+</dialog>
+
+<dialog id="editor">
+  <form method="dialog">
+    <header><h2>Edit the chart</h2><button class="quiet" value="close">Close</button></header>
+    <p class="row"><label>Title <input id="ed-title"></label><label>By <input id="ed-composer"></label></p>
+    <p class="row small"><label>Key <select id="ed-key"></select></label><label>Beats in a bar <select id="ed-meter"><option>3</option><option>4</option><option>5</option></select></label><label>Tempo <input id="ed-bpm" inputmode="numeric"></label><label>Style <select id="ed-genre"></select></label></p>
+    <textarea id="ed-text" rows="14" spellcheck="false" aria-label="Chords"></textarea>
+    <p id="ed-note" aria-live="polite"></p>
+    <p class="row" id="ed-times"><button type="button" class="quiet" id="ed-half">Half time (two bars become one)</button><button type="button" class="quiet" id="ed-double">Double time (one bar becomes two)</button></p>
+    <p class="row"><button type="button" class="ink" id="ed-save">Save</button><button type="button" class="quiet" id="ed-remove">Remove from my songs</button></p>
+  </form>
+</dialog>
+
+<div id="toast" role="status"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

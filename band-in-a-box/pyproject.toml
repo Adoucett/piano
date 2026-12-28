@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nordlm"
+version = "0.2.0"
+description = "FastAPI + React backend for the NordLM piano companion: real-time MIDI, chord/key analysis, iRealPro standards, and live score follow."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Aaron Doucett" }]
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "websockets>=12",
+    "mido>=1.3",
+    "python-rtmidi>=1.5",
+    "music21>=9.1",
+    "numpy>=1.26",
+    "appdirs>=1.4",
+    "sounddevice>=0.4",
+    "verovio>=4.0",
+    "pyRealParser>=0.1",
+    "python-multipart>=0.0.6",
+    "pyFluidSynth>=1.3",
+]
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
