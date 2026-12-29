@@ -20,6 +20,7 @@ from ..engine.musician import PERSONALITIES, TRIOS, family_of, register
 from ..engine.style_reactive import Tweaks
 from .arrange import CYCLES, arrange, bar_of
 from .mixer import LOGIC_CHANNEL, LOGIC_HAS, SLOTS, Strip, strips_for, usual_volume
+from .rig import FIRST, RIG, player_of
 from .sessions import SessionLog
 from .shadow import Shadow
 from .songs import HOME, Library
@@ -94,6 +95,8 @@ class Studio:
         self.logic_piano = s.get("logic_piano") is not False
         has = s.get("logic_tracks")
         self.logic_tracks = {x for x in (has if isinstance(has, list) else LOGIC_HAS) if x in SLOTS}
+        rig = s.get("logic_rig")                 # the instruments "Full Band.logicx" has tracks for
+        self.rig = frozenset(x for x in (rig if isinstance(rig, list) else ()) if x in RIG) | FIRST
         self.sessions = SessionLog(home / "sessions", self.tell, on=s.get("record") is not False)
         self.choruses, self.cycle, self.climb, self.loop = 0, "off", 0, None
         try:
@@ -200,11 +203,11 @@ class Studio:
     def _strips(self) -> list[Strip]:
         """The style's own mix, with whatever was changed in it before."""
         self.mix_logic = self.logic
-        out = strips_for(GENRES[self.genre], self.logic)
+        out = strips_for(GENRES[self.genre], self.logic, self.rig)
         kept = self.settings.get("mix", {}).get(self.genre, {})
         for s in out:
             mine = kept.get(s.slot, {})
-            if mine.get("out") == "synth" or mine.get("out") == "logic" and self.logic and s.slot in self.logic_tracks:
+            if mine.get("out") == "synth" or mine.get("out") == "logic" and self.logic and self._has_track(s):
                 s.out = mine["out"]              # Logic is closed, or has no such track: better the built-in sound than none
                 s.volume = usual_volume(GENRES[self.genre], s.slot, s.out)
             for k, v in mine.items():
@@ -213,6 +216,27 @@ class Studio:
                 if k in Strip.__dataclass_fields__ and k not in ("slot", "name", "solo"):
                     setattr(s, k, v)
         return out
+
+    def _has_track(self, s: Strip) -> bool:
+        return s.slot in self.logic_tracks or self.rig > FIRST and player_of(s.slot, s.program, self.rig) in self.rig
+
+    def do_sound_check(self, c: dict) -> None:
+        """Let one instrument in Logic be heard, while nothing else plays."""
+        if self.playing != "stopped":
+            raise ValueError("stop the band first")
+        self._send("sound_check", who=str(c.get("who", "")))
+
+    def do_logic_rig(self, c: dict) -> None:
+        """Logic has a track for each of these instruments; from now on they all play there."""
+        self.rig = frozenset(x for x in c["who"] if x in RIG) | FIRST
+        self.settings["logic_rig"] = sorted(self.rig)
+        for mix in self.settings.get("mix", {}).values():        # chosen when there was nothing better
+            for mine in mix.values():
+                mine.pop("out", None)
+        self.strips = self._strips()
+        self._send("rig", who=sorted(self.rig))
+        self._send("strips", strips=[asdict(s) for s in self.strips])
+        self._changed()
 
     def _plan(self) -> dict:
         self.revision += 1
@@ -409,7 +433,7 @@ class Studio:
                 change[k] = max(low, min(high, int(v)))
             elif k in ("on", "solo"):
                 change[k] = bool(v)
-            elif k == "out" and v == "logic" and strip.slot not in self.logic_tracks:
+            elif k == "out" and v == "logic" and not self._has_track(strip):
                 self.tell({"type": "no_track", "slot": strip.slot, "name": strip.name, "channel": LOGIC_CHANNEL[strip.slot] + 1})
             elif k == "out" and v in ("synth", "logic"):
                 change[k] = v
@@ -439,7 +463,7 @@ class Studio:
             raise ValueError("no such output")
         kept = self.settings.setdefault("mix", {}).setdefault(self.genre, {})
         for s in self.strips:
-            out = "logic" if to == "logic" and self.logic and s.slot in self.logic_tracks else "synth"
+            out = "logic" if to == "logic" and self.logic and self._has_track(s) else "synth"
             mine = kept.setdefault(s.slot, {})
             mine["out"] = out
             if s.out != out:
@@ -612,6 +636,7 @@ class Studio:
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
             self._send("piano", name=self.input)
             self._send("remote", on=self.remote)
+            self._send("rig", who=sorted(self.rig))
             for id_, trio in self.learned.items():
                 self._send("learned", id=id_, trio=trio)
             if not self.logic_piano:

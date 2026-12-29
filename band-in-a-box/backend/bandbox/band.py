@@ -179,6 +179,7 @@ class BandProcess:
         self.keys: list[list[int]] = []
         self.rec = Recorder()
         self.mixer = Mixer(self._note)
+        self._check: asyncio.Task | None = None  # an instrument being tried in Logic
         self.mixer.on_sent = self._sent
         self.mixer.silent = os.environ.get("BANDBOX_SILENT") == "1"
         self.piano = Piano(self._heard)
@@ -379,6 +380,11 @@ class BandProcess:
         await self.halt(now=True)
         self.mixer.panic()                           # and what slipped out while stopping
 
+    async def _sound_check(self, who: str) -> None:
+        problem = await self.mixer.sound_check(who)
+        if problem:
+            self.tell("problem", text=problem)
+
     async def _prepare(self, outs: set[str]) -> str | None:
         """Open an output without holding up the beat."""
         if self.mixer.silent or self.clock is None:
@@ -447,6 +453,15 @@ class BandProcess:
             genre = self.band.genre if self.band else None
             if genre:
                 self.mixer.set_gain(genre, float(c["value"]))
+        elif op == "rig":
+            problem = self.mixer.set_rig(c["who"])
+            if problem:
+                self.tell("problem", text=problem)
+        elif op == "sound_check":
+            if self.task is None or self.task.done():
+                if self._check is not None:
+                    self._check.cancel()
+                self._check = asyncio.create_task(self._sound_check(str(c.get("who", ""))))
         elif op == "logic_piano":
             problem = self.mixer.set_logic_piano(bool(c["on"]))
             if problem:

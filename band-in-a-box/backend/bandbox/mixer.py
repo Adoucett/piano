@@ -4,24 +4,24 @@ It has the same ``on`` / ``off`` / ``close`` / ``clock_callbacks`` as
 :class:`~backend.engine.band_output.BandOutput`, so ``live_band.play`` can use
 either. This one stays open between tunes: ``close`` only silences it.
 
-MIDI channels in Logic (1-based): bass 2, keys 3, guitar 4, pad 5, lead 6,
-second keys 7, percussion 8, drums 10, brush swirl 11.
+Who plays on which port and channel in Logic is in :mod:`.rig`.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
-from ..engine.band_output import (LOGIC_BASS_OCTAVE, LOGIC_TO_GM, PORT_NAME, SWIRL_KEYS, band_is_playing,
+from ..engine.band_output import (LOGIC_TO_GM, SWIRL_KEYS, band_is_playing,
                                   logic_is_running)
 from ..engine.balance import BALANCE
 from ..engine.drummer import RIGHT
 from ..engine.genres import BRUSH, Genre
 from ..engine.soundfont_loader import soundfont_path
-from ..midi.output_router import MidiOutputRouter
+from .rig import CHECK, FIRST, PORTS, RIG, Ports, player_of
 
 log = logging.getLogger(__name__)
 
@@ -58,13 +58,15 @@ class Strip:
     out: str = "synth"           # synth, logic
 
 
-def strips_for(genre: Genre, logic: bool) -> list[Strip]:
-    """The mixer as a genre wants it. Bass and drums go to Logic only where
-    the sounds loaded there suit the style."""
+def strips_for(genre: Genre, logic: bool, rig: Iterable[str] = FIRST) -> list[Strip]:
+    """The mixer as a genre wants it. Whoever has a track of his own in Logic plays there. With
+    only the first four tracks that is bass and drums, where the sounds loaded there suit the style."""
     out = "logic" if logic and genre.logic else "synth"
     parts = [Strip("bass", "Bass", genre.bass_sound, out=out), Strip("drums", "Drums", genre.kit, out=out),
              *(Strip(p.slot, p.name, p.program, p.on, pan=p.pan) for p in genre.parts)]
     for s in parts:                              # Logic has a balance of its own
+        if logic and frozenset(rig) > FIRST:
+            s.out = "logic" if player_of(s.slot, s.program, rig) in rig else "synth"
         s.volume = usual_volume(genre, s.slot, s.out)
     return parts
 
@@ -82,7 +84,8 @@ class Mixer:
         self._shut = False                       # after a panic nothing sounds until the next tune
         self.logic_piano = True
         self.silent = False                      # for tests: do everything but make sound
-        self._router: MidiOutputRouter | None = None
+        self._router: Ports | None = None
+        self.rig: frozenset[str] = FIRST         # who has a track in Logic
         self._synth: Any = None
         self._font = 0
         self._gain, self._level = GAIN, 1.0
@@ -107,13 +110,46 @@ class Mixer:
         if "logic" in outs and self._router is None:
             if band_is_playing():
                 return "Another live band is already playing in a terminal. Stop that one first (Ctrl-C there)."
-            router = MidiOutputRouter()
-            if not router.open_virtual(PORT_NAME):
+            router = Ports()
+            if not router.open(self._ports_needed()):
                 return "Could not create the MIDI port for Logic."
             self._router = router
             self._level_in_logic()
         if "synth" in outs and self._synth is None and not self._open_synth():
             return "The built-in sounds are not available (FluidSynth or its sound file is missing)."
+        return None
+
+    def _ports_needed(self) -> int:
+        return 1 + max(RIG[who].channel for who in self.rig) // 16
+
+    def _channels(self) -> set[int]:
+        """Everywhere in Logic a note of ours can be, tracks he made himself included."""
+        return {*LOGIC_CHANNEL.values(), *(RIG[who].channel for who in self.rig)}
+
+    def set_rig(self, who: Iterable[str]) -> str | None:
+        """Logic has a track for each of these. A problem, or None."""
+        self.close()
+        self.rig = frozenset(who) & RIG.keys() | FIRST
+        if self._router is not None and not self._router.open(self._ports_needed()):
+            return "Could not create another MIDI port for Logic."
+        return None
+
+    async def sound_check(self, who: str, seconds: float = 6.0) -> str | None:
+        """One instrument in Logic by itself, for a few seconds. Without a name only the ports are opened."""
+        problem = await asyncio.to_thread(self.prepare, {"logic"})
+        if problem is None and self._router is not None and not self._router.open(len(PORTS)):
+            problem = "Could not create another MIDI port for Logic."
+        if problem or who not in RIG or self._router is None:
+            return problem
+        player, keys = RIG[who], CHECK.get(who, (60, 64, 67))
+        for n in range(round(seconds / 0.5)):
+            key = keys[n % len(keys)] + 12 * player.octave
+            self._router.note_on(key, 85, channel=player.channel)
+            try:
+                await asyncio.sleep(0.45)
+            finally:
+                self._router.note_off(key, channel=player.channel)
+            await asyncio.sleep(0.05)
         return None
 
     def _open_synth(self, driver: str | None = "coreaudio") -> bool:
@@ -255,15 +291,19 @@ class Mixer:
         elif out == "synth" and self._synth is not None:
             self._synth.noteoff(ch, key)
 
-    @staticmethod
-    def _where(s: Strip, pitch: int) -> tuple[str, int, int] | None:
+    def _where(self, s: Strip, pitch: int) -> tuple[str, int, int] | None:
         """(output, channel, key) for one of our notes; None if this kit has no such sound."""
         slot = s.slot
         if s.out == "logic":
-            if slot == "drums":
+            who = player_of(slot, s.program, self.rig)
+            if who == "brushes":
                 return "logic", LOGIC_CHANNEL["swirl" if pitch in SWIRL_KEYS else "drums"], pitch
-            shift = 0 if slot == "perc" else 12 * (s.octave + (LOGIC_BASS_OCTAVE if slot == "bass" else 0))
-            return "logic", LOGIC_CHANNEL[slot], max(0, min(127, pitch + shift))
+            if slot == "drums":
+                pitch = 38 if pitch == RIGHT else pitch
+                return None if pitch in SWIRL_KEYS else ("logic", RIG[who].channel, LOGIC_TO_GM.get(pitch, pitch))
+            channel = RIG[who].channel if who in self.rig else LOGIC_CHANNEL[slot]      # a track he made himself
+            shift = 0 if slot == "perc" else 12 * (s.octave + RIG[who].octave)
+            return "logic", channel, max(0, min(127, pitch + shift))
         if slot == "drums":
             if s.program != BRUSH:               # sticks: no swirl, and the right hand is on the snare
                 if pitch in SWIRL_KEYS:
@@ -286,8 +326,8 @@ class Mixer:
         player's own piano may use is left alone."""
         self._shut = True
         self.close()
-        for name, ch in LOGIC_CHANNEL.items():
-            if self._router is not None and name != "piano":
+        for ch in self._channels() - {LOGIC_CHANNEL["piano"]}:
+            if self._router is not None:
                 self._router.all_notes_off(channel=ch)
                 self._router.control_change(120, 0, channel=ch)      # all sound off: tails too
         if self._synth is not None:
@@ -305,7 +345,7 @@ class Mixer:
                 self.set_logic_piano(True)
             self._level = FULL                   # nor the drums turned down
             self._level_in_logic()
-            for ch in LOGIC_CHANNEL.values():
+            for ch in self._channels():
                 self._router.all_notes_off(channel=ch)
             time.sleep(0.05)                     # let the last note-offs out before the port goes
             self._router.close()

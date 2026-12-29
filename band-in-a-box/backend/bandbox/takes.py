@@ -448,7 +448,7 @@ def _band_tracks(take: dict, grid: _Grid, end: int) -> list[_Track]:
         track, held = tracks[slot]
         if where in held:                                    # struck again while down: one off for each on
             track.let_go(tick, {where: held.pop(where)})
-        track.add(tick, mido.Message("note_on", channel=it["ch"], note=it["key"], velocity=max(1, min(127, it["vel"]))))
+        track.add(tick, mido.Message("note_on", channel=it["ch"] % 16, note=it["key"], velocity=max(1, min(127, it["vel"]))))
         held[where] = track.at
 
     for it in take["context"]["sounding"]:

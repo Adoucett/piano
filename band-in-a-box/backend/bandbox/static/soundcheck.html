@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><title>Band Box sound check</title>
+<style>body{font:16px system-ui;margin:24px;max-width:1000px}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:6px 10px;border-bottom:1px solid #ccc}button{font:inherit;padding:6px 14px}input{width:20px;height:20px}#msg{min-height:1.5em;font-weight:600}</style>
+<h1>Sound check for Logic</h1>
+<p>Play sends six seconds of notes to that one track. Tick Works when its meter in Logic moves and no other band track's does.</p>
+<p id="msg">Connecting</p>
+<table><thead><tr><th>Track<th>MIDI Input<th>MIDI In Channel<th>Sound<th><th>Works</thead><tbody id="rows"></tbody></table>
+<p><button id="use">Use the ticked tracks in the band</button></p>
+<script>
+const msg = t => document.getElementById("msg").textContent = t;
+const ws = new WebSocket(`ws://${location.host}/ws`), send = m => ws.send(JSON.stringify(m));
+ws.onopen = () => { msg("Ready. The three MIDI ports are open."); send({ do: "sound_check" }); };
+ws.onclose = () => msg("Band Box is not running. Start it and reload this page.");
+ws.onmessage = e => { const m = JSON.parse(e.data); if (["problem", "error"].includes(m.type)) msg(m.text || "That did not work."); };
+fetch("/api/rig").then(r => r.json()).then(rig => {
+  for (const i of rig) {
+    const row = document.getElementById("rows").insertRow();
+    for (const t of [i.name, i.port, i.channel, i.patch]) row.insertCell().textContent = t;
+    const play = document.createElement("button"); play.textContent = "Play";
+    play.onclick = () => { msg(`Playing ${i.name}: ${i.port}, channel ${i.channel}`); send({ do: "sound_check", who: i.id }); };
+    const ok = document.createElement("input"); ok.type = "checkbox"; ok.checked = i.on; ok.dataset.id = i.id; ok.ariaLabel = `${i.name} works`;
+    row.insertCell().append(play); row.insertCell().append(ok);
+  }
+});
+document.getElementById("use").onclick = () => { const who = [...document.querySelectorAll("input:checked")].map(x => x.dataset.id); send({ do: "logic_rig", who }); msg(`${who.length} tracks are now used by the band.`); };
+</script>

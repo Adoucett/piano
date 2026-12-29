@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebS
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .rig import PORTS, RIG
 from ..analysis import ireal
 from ..engine.genres import GENRES
 from ..engine.musician import PERSONALITIES, TRIOS
@@ -286,6 +287,11 @@ def make_app(studio: Studio) -> FastAPI:
         return out
 
     # ----- the live connection ---------------------------------------------------------------
+
+    @app.get("/api/rig")
+    def rig() -> list[dict]:
+        return [{"id": k, "name": i.name, "port": PORTS[i.channel // 16], "channel": i.channel % 16 + 1, "patch": i.patch, "on": k in studio.rig}
+                for k, i in RIG.items()]
 
     @app.websocket("/ws")
     async def live(ws: WebSocket) -> None:

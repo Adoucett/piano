@@ -1,5 +1,7 @@
 # Wiring Band Box into Logic Pro, and the first play test
 
+For the full band, every instrument on its own track, see `LOGIC_FULL_BAND.md`. This file covers the first four tracks.
+
 Written for a desktop assistant that can drive the mouse and keyboard (this coding
 agent cannot). Follow it in order. After each step there is a **Check** - confirm it
 from the screen before moving on. If a Check fails twice, stop and report; do not
